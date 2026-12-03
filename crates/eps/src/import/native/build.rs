@@ -178,17 +178,25 @@ impl ReadText {
         self.frames.get_or_insert_with(|| ai::text_frames(data))
     }
 
-    /// The text document of `data` ([`Texts::read`]), if it has one that can be read.
-    fn texts(&mut self, data: &[u8]) -> Option<&Texts> {
+    /// The text document of `data` ([`Texts::read`]), if it has one that can be read, with the widths
+    /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
+    /// when it is first read, before any of its fonts is found: each is found once, with the widths
+    /// it has then. Every check and build of one open passes the same widths.
+    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
-        self.texts.get_or_insert_with(|| Texts::read(data)).as_ref()
+        self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
-    /// [`Self::texts`] with its characters painted by `patterns` ([`Texts::with_patterns`]).
-    fn texts_with(&mut self, data: &[u8], patterns: std::collections::HashMap<String, vectorcraft_color::Paint>) -> Option<&Texts> {
+    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
+    fn texts_with(
+        &mut self,
+        data: &[u8],
+        paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        page_widths: &vectorcraft_pdf::PageWidths,
+    ) -> Option<&Texts> {
         self.forget_in_tests();
-        let texts = self.texts.take().unwrap_or_else(|| Texts::read(data)).map(|t| t.with_patterns(patterns));
-        self.texts.insert(texts).as_ref()
+        let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
+        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
     }
 }
 
@@ -217,7 +225,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     for info in &mut infos {
         info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(|p| PathData::from_bezpath(&(structure.to_doc * p.clone())));
     }
-    let Some(texts) = text.texts(data) else { return false };
+    let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
         .iter()
@@ -334,9 +342,11 @@ pub(super) fn build_weighing(
         placeholders,
         placed_elsewhere,
         placed_pages,
+        placed_eps,
         envelopes_drawn,
         styles_read,
-        text_patterns,
+        text_paints,
+        page_widths,
         canvas_scale,
         symbols_own_size,
         xml_ids,
@@ -497,7 +507,7 @@ pub(super) fn build_weighing(
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), infos.iter().all(|i| !i.shown), &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
-    let texts = text.texts_with(data, text_patterns);
+    let texts = text.texts_with(data, text_paints, &page_widths);
     // Each story is read once, however many text objects name it.
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
@@ -555,7 +565,7 @@ pub(super) fn build_weighing(
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
     let bound = [&bound_text, &bound_visible];
-    let typed = settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    let (typed, moved) = settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
@@ -643,34 +653,51 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &mut notes);
-    placed_documents(&mut doc, &placed_pages);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &moved, &mut notes);
+    if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
+        notes.push(ai::LINKED_PREVIEWS.to_string());
+    }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
     Ok((doc, notes))
 }
 
-/// The linked images of `pages` that are still in `doc`, opacity-mask art included, as placed
-/// documents of their page and box, over the same place, each showing the same preview until its
-/// file is read. An image bound to an image variable stays a linked image, the object an image
-/// variable binds.
-fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage]) {
-    if pages.is_empty() {
-        return;
+/// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art included, as placed
+/// documents of their page and box. PDF pages keep their previews, and EPS files keep their included
+/// bytes. An image bound to an image variable stays a linked image, the object an image variable binds.
+/// Returns whether an included EPS file stays a linked image that way, showing its preview.
+pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
+    if pages.is_empty() && eps.is_empty() {
+        return false;
     }
     let vars = &doc.variables;
     let image_bound = |id: &NodeId| {
         vars.bindings.get(id).is_some_and(|names| names.iter().any(|v| vars.variable(v).is_some_and(|v| v.kind == VariableKind::Image)))
     };
     let pages: std::collections::HashMap<NodeId, ai::PlacedPage> = pages.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, *p)).collect();
+    let previews = eps.iter().any(|p| image_bound(&p.id));
+    let eps: std::collections::HashMap<NodeId, &ai::PlacedEps> = eps.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, p)).collect();
     for layer in &mut doc.layers {
-        to_placed_documents(Arc::make_mut(layer), &pages);
+        to_placed_documents(Arc::make_mut(layer), &pages, &eps, &mut doc.images);
     }
+    previews
 }
 
 /// [`placed_documents`] in `n` and everything in it.
-fn to_placed_documents(n: &mut Node, pages: &std::collections::HashMap<NodeId, ai::PlacedPage>) {
+fn to_placed_documents(
+    n: &mut Node,
+    pages: &std::collections::HashMap<NodeId, ai::PlacedPage>,
+    eps: &std::collections::HashMap<NodeId, &ai::PlacedEps>,
+    images: &mut std::collections::BTreeMap<String, vectorcraft_doc::ImageBlob>,
+) {
+    if let Some(eps) = eps.get(&n.id)
+        && let NodeKind::Image(im) = &n.kind
+        && im.link.is_some()
+    {
+        images.entry(eps.placed.key.clone()).or_insert_with(|| eps.blob.clone());
+        n.kind = NodeKind::PlacedDocument(Box::new(eps.placed.clone()));
+    }
     // A box too small to take the image's pixels to (its transform not finite) keeps the linked image.
     if let Some(page) = pages.get(&n.id)
         && let NodeKind::Image(im) = &n.kind
@@ -694,21 +721,22 @@ fn to_placed_documents(n: &mut Node, pages: &std::collections::HashMap<NodeId, a
         n.kind = NodeKind::PlacedDocument(Box::new(placed));
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        to_placed_documents(Arc::make_mut(&mut m.art), pages);
+        to_placed_documents(Arc::make_mut(&mut m.art), pages, eps, images);
     }
     for c in n.children_mut().into_iter().flatten() {
-        to_placed_documents(Arc::make_mut(c), pages);
+        to_placed_documents(Arc::make_mut(c), pages, eps, images);
     }
 }
 
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). An object is bound when it is of the variable's kind:
-/// type for a text variable, a linked image for an image variable, any object for a visibility
-/// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
-/// on locked artboards keep their bindings. Graph variables and
-/// variables of unknown kind bind nothing. The note counts the bindings that weren't made, with
+/// variable the one text object among them, or, where that hidden text object went for a live
+/// envelope's type, the type in the envelope's contents, by `moved`). An object is bound when it is
+/// of the variable's kind: type for a text variable, a linked image for an image variable, any
+/// object for a visibility variable. Locked and hidden objects, objects in locked or hidden layers
+/// and groups, and objects on locked artboards keep their bindings. Graph variables and variables
+/// of unknown kind bind nothing. The note counts the bindings that weren't made, with
 /// `skipped` more that the reader left out.
 fn bind_variables(
     doc: &mut Document,
@@ -716,6 +744,7 @@ fn bind_variables(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
+    moved: &std::collections::HashMap<NodeId, NodeId>,
     notes: &mut Vec<String>,
 ) {
     let mut skipped = skipped;
@@ -730,7 +759,7 @@ fn bind_variables(
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
-                    [one] => vec![*one],
+                    [one] => vec![moved.get(one).copied().filter(|id| doc.node(*id).is_some()).unwrap_or(*one)],
                     _ => vec![],
                 },
                 None => vec![id],
@@ -782,10 +811,10 @@ fn bound_slots(
 /// `restyled`. Fails as [`resolve_text_wrap`] does when the looks give the wrap shapes too many
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
-/// no text variable and no visibility variable, `bound`'s second set, and no wrap object); the
-/// others keep their drawn art, with a note. Returns each live envelope of type's place among the
-/// envelopes of type (in the order they were read) and id, with what takes its place again (its
-/// hidden type, then its drawn art).
+/// no visibility variable, `bound`'s second set, and no wrap object); the others keep their drawn
+/// art, with a note. Returns each live envelope of type's place among the envelopes of type (in the
+/// order they were read) and id, with what takes its place again (its hidden type, then its drawn
+/// art), and each hidden text object whose type went into a live envelope, with that type's id.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
@@ -794,21 +823,24 @@ fn settle_warped_type(
     bound: [&BTreeSet<NodeId>; 2],
     restyled: &mut Vec<Rect>,
     notes: &mut Vec<String>,
-) -> Result<Vec<(usize, NodeId, Vec<Node>)>, String> {
+) -> Result<TypedEnvelopes, String> {
     let [bound_text, bound_visible] = bound;
-    let made = |slot| match filled.get(&slot).map(|f| f.text.as_slice()).filter(|_| !bound_text.contains(&slot)) {
+    let made_type = |slot| match filled.get(&slot).map(|f| f.text.as_slice()) {
         Some(&[one]) => Some(one),
         _ => None,
     };
+    let made = |slot| made_type(slot).filter(|_| !bound_text.contains(&slot));
     // An envelope's type: the one text object a slot became (hidden, with nothing else), named as
-    // the slot (made type is no longer weighed against the page: the envelope draws it). A variable
-    // binds the hidden text object a slot became, which the live envelope's type takes the place of
-    // with an id of its own: a slot bound to one keeps its type hidden, and the drawn art stays.
+    // the slot (made type is no longer weighed against the page: the envelope draws it). The live
+    // envelope's type takes the place of that hidden text object with an id of its own: a text
+    // variable bound to the hidden one binds the type in the envelope instead ([`bind_variables`]).
+    // A visibility variable would show and hide only the type in the envelope, not the envelope, so
+    // a slot bound to one keeps its type hidden, and the drawn art stays.
     let type_of = |doc: &Document, slot: NodeId| {
         if bound_visible.contains(&slot) {
             return None;
         }
-        let id = made(slot).filter(|id| !threaded.contains(id) && filled.get(&slot).is_some_and(|f| f.objects == [*id]))?;
+        let id = made_type(slot).filter(|id| !threaded.contains(id) && filled.get(&slot).is_some_and(|f| f.objects == [*id]))?;
         let mut text = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && n.extras().wrap.is_none())?.clone();
         if let Some(name) = text.name.as_deref().and_then(|n| n.strip_prefix(MADE)) {
             text.name = (!name.is_empty()).then(|| name.to_string());
@@ -824,8 +856,13 @@ fn settle_warped_type(
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
         resolve_text_wrap(doc)?;
     }
-    Ok(typed.put_back)
+    Ok((typed.put_back, typed.moved.into_iter().collect()))
 }
+
+/// What [`settle_warped_type`] returns: each live envelope of type's place, id and what takes its
+/// place again, and each hidden text object whose type went into a live envelope, with that type's
+/// id.
+type TypedEnvelopes = (Vec<(usize, NodeId, Vec<Node>)>, std::collections::HashMap<NodeId, NodeId>);
 
 /// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
 pub(crate) const MAX_WRAP_WORK: usize = 2_000_000;
@@ -1905,11 +1942,12 @@ fn outside_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(N
 }
 
 /// Where the placed files that show in `nodes` are: the linked images the editing data's reader
-/// makes of them.
+/// makes of them, and the placed documents it makes of the EPS files whose bytes it includes.
 fn placed_files(nodes: &[Arc<Node>], out: &mut Vec<Rect>) {
     for n in nodes.iter().filter(|n| n.visible) {
         match &n.kind {
             NodeKind::Image(im) if im.link.is_some() => out.extend(n.visual_bounds()),
+            NodeKind::PlacedDocument(_) => out.extend(n.visual_bounds()),
             _ => {
                 if let Some(c) = n.children() {
                     placed_files(c, out);
@@ -2789,7 +2827,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v

@@ -2240,6 +2240,53 @@ fn ai_variable_bindings_bind_the_objects_they_name() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable library")), "{:?}", r.warnings);
 }
 
+/// A text variable bound to a story by the story's own XML id (`AI11_StoryUID` in the text object's
+/// `/StoryDictionary`, not the object's `AI10_ArtUID`) binds the type made from that story, also
+/// when the story is written twice, plainly and on `%_` lines, and leaves no note.
+#[test]
+fn a_text_variable_bound_to_its_story_binds_the_type() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, id: &str| {
+        let docref = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&docref))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_name", "story_x5F_1"), declare("v_number", "story_x5F_2")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let with_story = |story: u32, uid: &str| {
+        text_object(story).replace(
+            "2 /TextAntialiasing ,",
+            &format!("/Dictionary :\n/XMLUID : ({uid}) ; (AI11_StoryUID) ,\n; /StoryDictionary ,\n2 /TextAntialiasing ,"),
+        )
+    };
+    // Each story is also written on `%_` lines, before the plain copy for one and after it for the
+    // other: the commented copy goes, and the story's id names the plain one.
+    let commented = |text: String| text.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let spare = format!(
+        "{}{}{}{}{}{}",
+        commented(with_story(0, "story_x5F_1")),
+        with_story(0, "story_x5F_1"),
+        named("art_x5F_1"),
+        with_story(1, "story_x5F_2"),
+        named("art_x5F_2"),
+        commented(with_story(1, "story_x5F_2"))
+    );
+    let doc = text_document(&[("Name\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("23\r", 0, (8200.0, 8150.0), (0.0, 0.0), 0.0)]);
+    // A layer that shows and doesn't print, which the page doesn't draw: the type is made from the text document.
+    let spare = layer("Spare", true, &spare).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
+    let art = native_with_text(&(library + &layer("Back", true, &square(10, 10)) + &spare), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    let types: Vec<vectorcraft_doc::NodeId> =
+        r.document.layers[1].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    assert_eq!(types.len(), 2, "{:?}", r.warnings);
+    let vars = &r.document.variables;
+    assert_eq!(vars.objects_of("v_name"), [types[0]], "{:?}", r.warnings);
+    assert_eq!(vars.objects_of("v_number"), [types[1]], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
@@ -3452,6 +3499,105 @@ fn type_from_the_text_document_takes_the_version_its_font_record_keeps() {
     assert_eq!(version("/0 (VertestInk-Regular) /VersionString (1.1)"), "1.1");
 }
 
+/// The widths a `.ai`'s PDF part gives the characters of `text` in its font `name` (a subset of
+/// it, a TrueType font in `WinAnsiEncoding`): those `width` gives each, in thousandths of an em.
+fn page_widths(name: &str, text: &str, width: impl Fn(char) -> f64) -> vectorcraft_pdf::PageWidths {
+    let widths: Vec<String> = (32u8..=126).map(char::from).map(|c| if text.contains(c) { width(c).to_string() } else { "0".into() }).collect();
+    let font = format!(
+        "/Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+{name} /FirstChar 32 /Widths [{}] /Encoding /WinAnsiEncoding >> >>",
+        widths.join(" ")
+    );
+    let page = vectorcraft_testkit::pdf::PdfPage { resources: font, ..vectorcraft_testkit::pdf::PdfPage::new(100.0, 100.0, "") };
+    vectorcraft_pdf::open_pdf(&vectorcraft_testkit::pdf::pdf_with(&[page], &[], None), None).unwrap().page_widths()
+}
+
+/// [`page_widths`] of a composite font (`Identity-H`, a TrueType CIDFont) whose `ToUnicode` map gives
+/// CID 1 the first character of `text`, CID 2 the next and so on, `W` their widths.
+fn page_widths_cid(name: &str, text: &str, width: impl Fn(char) -> f64) -> vectorcraft_pdf::PageWidths {
+    let chars: Vec<char> = text.chars().collect();
+    let pairs: Vec<String> = chars.iter().enumerate().map(|(i, c)| format!("<{:04X}> <{:04X}>", i + 1, u32::from(*c))).collect();
+    let cmap = format!(
+        "begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n{} beginbfchar\n{}\nendbfchar\nendcmap\n",
+        pairs.len(),
+        pairs.join("\n")
+    );
+    let w: Vec<String> = chars.iter().map(|c| width(*c).to_string()).collect();
+    let extra = vectorcraft_testkit::pdf::first_extra(1);
+    let font = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+{name}-Identity-H /Encoding /Identity-H /ToUnicode {extra} 0 R \
+         /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+{name} /W [1 [{}]] >>] >> >>",
+        w.join(" ")
+    );
+    let page = vectorcraft_testkit::pdf::PdfPage { resources: font, ..vectorcraft_testkit::pdf::PdfPage::new(100.0, 100.0, "") };
+    let file = vectorcraft_testkit::pdf::pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len())], None);
+    vectorcraft_pdf::open_pdf(&file, None).unwrap().page_widths()
+}
+
+/// The advance of `c` in installed `face`, in thousandths of an em.
+fn advance(face: &vectorcraft_text::FontFace, c: char) -> f64 {
+    face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em()
+}
+
+/// The version of the face that type from the text document of a `.ai` whose font record is
+/// `record` (in place of `/0 (Helvetica)`) is set in, its layers read alone with `widths`, the
+/// widths its PDF part gives the characters of its fonts.
+fn version_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> String {
+    let doc = text_document(&[("Hamburg\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen("/0 (Helvetica)", record, 1);
+    let file = private(&native_with_text(&layer("Art", true, &text_object(0)), &doc));
+    let names = crate::NameEncoding::default();
+    let Ok((d, notes)) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, widths) else { panic!("{record}: opened with the page") };
+    let texts = text_of(&d.layers[0]);
+    assert_eq!(texts.len(), 1, "{record}: {notes:?}");
+    vectorcraft_text::FontDb::global().style_face(&texts[0].runs[0].style).unwrap().version.clone()
+}
+
+/// Two installed copies of one font can share its PostScript name, family and style, and differ
+/// in their glyphs' widths alone. Type from the text document of a `.ai` whose font record keeps no
+/// version is set in the copy that sets the characters its PDF part draws at the widths the PDF
+/// part gives them, also when the record spells the name with other punctuation. Without those
+/// widths, or when no copy sets the characters at them, it takes the copy it took before (the first
+/// loaded); a version the record keeps decides first. The widths of a simple font in
+/// `WinAnsiEncoding` and of a composite font with a `ToUnicode` map both tell the copies apart.
+#[test]
+fn type_from_the_text_document_takes_the_copy_that_sets_the_pages_widths() {
+    install(&[(true, ("Widtest Ink", "Regular", "1.0", "WidtestInk-Regular")), (false, ("Widtest Ink", "Regular", "1.1", "WidtestInk-Regular"))]);
+    let copies = vectorcraft_text::FontDb::global().postscript_faces("WidtestInk-Regular");
+    let copy = |version: &str| copies.iter().find(|f| f.version == version).unwrap().clone();
+    let (old, new) = (copy("1.0"), copy("1.1"));
+    assert!((advance(&old, 'H') - advance(&new, 'H')).abs() > 10.0, "the copies set the type at other widths");
+    let on = |name: &str, face: &vectorcraft_text::FontFace| page_widths(name, "Hamburg", |c| advance(face, c));
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", Default::default()), "1.0");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", on("WidtestInk-Regular", &new)), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", on("WidtestInk-Regular", &old)), "1.0");
+    // Widths a file rounds are within 1/1000 em of the advances; farther off, they aren't the copy's.
+    let off = |by: f64| page_widths("WidtestInk-Regular", "Hamburg", |c| advance(&new, c) + by);
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", off(0.9)), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", off(-0.9)), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", off(2.0)), "1.0");
+    // A record whose name differs from the copies' in punctuation alone, as its PDF part's font.
+    assert_eq!(version_on_page("/0 (Widtest-Ink-Regular)", on("Widtest-Ink-Regular", &new)), "1.1");
+    // Widths of another font, or no copy setting the characters at the PDF part's widths.
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", on("OtherInk-Regular", &new)), "1.0");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", page_widths("WidtestInk-Regular", "Hamburg", |_| 1000.0)), "1.0");
+    // A version the record keeps picks the copy, and one that isn't installed gives the copy it gave.
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular) /5 (1.0)", on("WidtestInk-Regular", &new)), "1.0");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular) /5 (9.9)", on("WidtestInk-Regular", &new)), "1.0");
+    // The widths of a composite font.
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", page_widths_cid("WidtestInk-Regular", "Hamburg", |c| advance(&new, c))), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", page_widths_cid("WidtestInk-Regular", "Hamburg", |c| advance(&old, c))), "1.0");
+    // A font installed once is set in that copy whatever the widths.
+    install(&[(true, ("Onewtest Ink", "Regular", "1.0", "OnewtestInk-Regular"))]);
+    assert_eq!(version_on_page("/0 (OnewtestInk-Regular)", on("OnewtestInk-Regular", &new)), "1.0");
+    // Of several copies that set the characters at the widths, the first in the order the faces
+    // are found (the first loaded).
+    install(&[
+        (true, ("Firstwtest Ink", "Regular", "1.0", "FirstwtestInk-Regular")),
+        (false, ("Firstwtest Ink", "Regular", "1.1", "FirstwtestInk-Regular")),
+        (false, ("Firstwtest Ink", "Regular", "1.2", "FirstwtestInk-Regular")),
+    ]);
+    assert_eq!(version_on_page("/0 (FirstwtestInk-Regular)", on("FirstwtestInk-Regular", &new)), "1.1");
+}
+
 /// A story with no runs, and a run or paragraph that names no style, is set in `[Normal Character
 /// Style]` and `[Normal Paragraph Style]` before the text document's base attributes. A Large
 /// Canvas copy (1:10) writes the styles at the art's scale (1.2 for 12 points, 0.6 for a 6-point
@@ -3753,6 +3899,85 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     expected.extend("efghijklmnopq".chars().map(|c| want(c, "black", "none")));
     assert_eq!(chars, expected);
     assert_eq!(r.document.pattern("Dots").map(|p| p.tile.height()), Some(4.0));
+}
+
+#[test]
+fn type_set_in_a_spot_ink_takes_it_from_the_art_style_its_paint_names() {
+    // GUARDS: type set in a spot ink or a global process colour came in as a process colour, so it
+    // printed on the process plates (and white type on none): the text document keeps only the
+    // colour's process values at its tint, and the ink's name and tint are in the art style that
+    // key 5 of the paint names, a style of one paint (`/SimpleStyle`), its fill's for a stroke too.
+    use vectorcraft_color::{Color, Paint};
+    let simple = |name: &str, paint: &str| {
+        format!(
+            "/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 O\n{paint}\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n"
+        )
+    };
+    let styles = [
+        simple("Anon 1", "0 0 0 0 (White Ink) 0 x"),
+        simple("Anon 2", "0 1 1 0 (Red Ink) 0.4 x"),
+        simple("Anon 3", "0 0 0 0 1 1 1 (Chalk) 0 1 Xx"),
+        simple("Anon 4", "0 0.5 1 0 (Brand Orange) 0 0 Xk"),
+        // Styles that give no swatch colour: a process colour, a stroke's colour after the fill's.
+        simple("Anon 5", "0 1 1 0 k"),
+        simple("Anon 6", "0 0 0 0 (Stray Ink) 0 x\n0 0 0 1 K"),
+    ]
+    .concat();
+    let styles = format!("%AI9_BeginArtStyles\n{styles}%AI9_EndArtStyles\n");
+    let doc = text_document(&[("abcdefghijklmn\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let one = "<< /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 15 >>";
+    assert!(doc.contains(one));
+    // Each paint keeps the process values of its colour at its tint, as the files do.
+    let cmyk = |v: &str, style: &str| format!("<< /99 /CAITextPaint /5 ({style}) /0 << /0 2 /1 [ 1.0 {v} ] >> >>");
+    let rgb = |v: &str, style: &str| format!("<< /99 /CAITextPaint /5 ({style}) /0 << /0 1 /1 [ 1.0 {v} ] >> >>");
+    let run = |own: &str| format!("<< /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 {own} >> >> >> /1 2 >>");
+    let white = cmyk("0.0 0.0 0.0 0.0", "Anon 1");
+    let runs = [
+        run(&format!("/53 {white}")),
+        run(&format!("/53 {}", cmyk("0.0 .6 .6 0.0", "Anon 2"))),
+        run(&format!("/53 {}", rgb("1.0 1.0 1.0", "Anon 3"))),
+        run(&format!("/53 {}", cmyk("0.0 .5 1.0 0.0", "Anon 4"))),
+        run(&format!("/53 {} /57 true /54 {white} /63 2.0", cmyk("0.0 1.0 1.0 0.0", "Anon 5"))),
+        run(&format!("/53 {}", cmyk("0.0 0.0 0.0 0.0", "Anon 6"))),
+        // A style the file doesn't have, over "m", "n" and the story's end.
+        run(&format!("/53 {}", cmyk("0.0 0.0 0.0 1.0", "Anon 7"))).replace("/1 2 >>", "/1 3 >>"),
+    ];
+    let doc = doc.replacen(one, &runs.join(" "), 1);
+    // The art beside the type paints with one of the inks too: the type's is the same swatch.
+    let spare = format!("0 1 1 0 (Red Ink) 0 x\n{}\n{}", square_path(30, 30), text_object(0));
+    let art = native_with_text(&format!("{styles}{}{}", layer("Back", true, &square(10, 10)), layer("Spare", false, &spare)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    // Each character's fill and stroke: the swatch it is linked to at its tint, else "process".
+    let paint = |p: &Paint| match p {
+        Paint::Solid { swatch: Some(name), tint, .. } => format!("{name} at {:.0} %", tint * 100.0),
+        Paint::Solid { swatch: None, .. } => "process".into(),
+        Paint::None => "none".into(),
+        other => format!("{other:?}"),
+    };
+    let chars: Vec<(char, String, String)> =
+        texts[0].runs.iter().flat_map(|r| r.text.chars().map(|c| (c, paint(&r.style.fill), paint(&r.style.stroke))).collect::<Vec<_>>()).collect();
+    let want = |c: char, fill: &str, stroke: &str| (c, fill.to_string(), stroke.to_string());
+    let mut expected = vec![];
+    expected.extend(['a', 'b'].map(|c| want(c, "White Ink at 100 %", "none")));
+    expected.extend(['c', 'd'].map(|c| want(c, "Red Ink at 60 %", "none")));
+    expected.extend(['e', 'f'].map(|c| want(c, "Chalk at 100 %", "none")));
+    expected.extend(['g', 'h'].map(|c| want(c, "Brand Orange at 100 %", "none")));
+    expected.extend(['i', 'j'].map(|c| want(c, "process", "White Ink at 100 %")));
+    expected.extend("klmn".chars().map(|c| want(c, "process", "none")));
+    assert_eq!(chars, expected);
+    // The tinted ink draws as its tint, the colour the text document keeps for it.
+    let red = texts[0].runs.iter().find(|r| r.text.starts_with('c')).and_then(|r| r.style.fill.color());
+    assert_eq!(red, Some(Color::cmyk(0.0, 1.0, 1.0, 0.0).tinted(0.6)));
+    // The inks are the document's spot swatches, each once, and the global colour a process one.
+    let swatch = |name: &str| r.document.swatches_iter().filter(|s| s.name == name).map(|s| (s.spot, s.global)).collect::<Vec<_>>();
+    for ink in ["White Ink", "Red Ink", "Chalk"] {
+        assert_eq!(swatch(ink), [(true, true)], "{ink}");
+    }
+    assert_eq!(swatch("Brand Orange"), [(false, true)]);
+    assert_eq!(r.document.swatch("White Ink").and_then(|s| s.paint.color()), Some(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    assert_eq!(r.document.swatch("Chalk").and_then(|s| s.paint.color()), Some(Color::rgb(1.0, 1.0, 1.0)));
 }
 
 #[test]
@@ -5509,6 +5734,66 @@ fn a_small_label_of_the_page_in_no_text_object_is_noted() {
     assert!(note.is_some_and(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// Point type that isn't aligned left is matched with the page's type where it draws: right-aligned
+/// type ends at its anchor and centered type lies round it, so the page's type there is theirs and
+/// nothing is noted as left out. (The box of type that isn't laid out yet runs right from its
+/// anchor, past the page's type.)
+#[test]
+fn right_aligned_and_centered_point_type_takes_the_pages_type_where_it_draws() {
+    // "Hi there" in 14 point Helvetica is about 49 points wide. The anchors are 90 and 50 across the
+    // art; the page draws the line so that it ends at the first and lies round the second.
+    for (align, anchor, at) in [(1, 8231.5, 41.0), (2, 8191.5, 25.5)] {
+        let doc = text_document(&[("Hi there\r", align, (anchor, 8180.0), (0.0, 0.0), 0.0)]);
+        let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
+        let page = format!("0 1 0 0 setcmykcolor /Helvetica findfont 14 scalefont setfont {at} 61.5 moveto (Hi there) show");
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "{align}: {:?}", r.warnings);
+        let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+        assert_eq!(texts, ["Hi there"], "{align}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{align}: {:?}", r.warnings);
+    }
+}
+
+/// Centered point type at a heading's size, set tight, is matched with the page's type where it
+/// draws, round its anchor. (The box of type that isn't laid out yet runs right from the anchor and
+/// holds the right half of the line; with a leading under the type's size it ends at the baseline,
+/// so it holds less than the half of the page's type the match needs. At 14 points the 6 points
+/// round the box make up for it.)
+#[test]
+fn centered_point_type_at_a_heading_s_size_takes_the_pages_type_where_it_draws() {
+    // A 500 × 150 artboard, its centre (250, 75) the canvas centre 8191.5. "Hi there, hi" in 72 point
+    // Helvetica on a 58 point leading is about 348 points wide; its anchor is the artboard's middle,
+    // 86.5 points up.
+    let doc = text_document(&[("Hi there, hi\r", 2, (8191.5, 8180.0), (0.0, 0.0), 0.0)]).replacen("/1 14.0 /53", "/1 72.0 /4 false /5 58.0 /53", 1);
+    let art = native_with_text(&layer("Art", true, &text_object(0)), &doc).replace("0 0 100 100", "0 0 500 150").replacen(
+        "%AI3_TemplateBox: 50 50 50 50",
+        "%AI3_TemplateBox: 250 75 250 75",
+        1,
+    );
+    let page = "0 1 0 0 setcmykcolor /Helvetica findfont 72 scalefont setfont 76 86.5 moveto (Hi there, hi) show";
+    let file = String::from_utf8(eps(page, &art)).unwrap().replacen("%%BoundingBox: 0 0 100 100", "%%BoundingBox: 0 0 500 150", 1);
+    let r = import(file.as_bytes()).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(texts, ["Hi there, hi"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// Right-aligned point type that the page draws in another colour differs from the page as type,
+/// where it draws, before its anchor: the layers are read and the note says the type differs.
+/// (Counted as art, away from the box of type that isn't laid out, it sent the file to its page.)
+#[test]
+fn right_aligned_point_type_that_differs_from_the_page_differs_as_type() {
+    let doc = text_document(&[("Hi there\r", 1, (8231.5, 8180.0), (0.0, 0.0), 0.0)]);
+    let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
+    // The text document's type is magenta; the page draws it black, ending at the anchor.
+    let page = "0 0 0 1 setcmykcolor /Helvetica findfont 14 scalefont setfont 41 61.5 moveto (Hi there) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.starts_with("the type on the layers differs from the file's own page")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.starts_with("the art on the layers differs")), "{:?}", r.warnings);
+}
+
 /// A ligature the page shows by a glyph its font's encoding names `uniE028` (a private-use
 /// character, without the letters it stands for) is the letters of its text object: the page's type
 /// has one, and nothing is noted as left out.
@@ -6351,7 +6636,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
-    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     // A PDF part the layers don't draw as.
     let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, false, 1.0, names);
     assert!(read, "{notes:?}");
@@ -6360,7 +6645,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     assert_eq!(loose, [("Note".to_string(), true), ("FLUX".to_string(), false)], "{notes:?}");
     assert!(notes.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{notes:?}");
     // A PDF part that draws as those layers, with the drawn art: the envelope opens live.
-    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     let (d, notes, read) = crate::layered_ai_from(layers, d, vec![], false, false, 1.0, names);
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
@@ -6388,7 +6673,7 @@ fn layers_that_open_alone_read_their_text_once() {
     let doc = unsplit_text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Mid\r", 2, (8191.5, 8191.5), (0.0, 0.0), -10.0)]);
     let art = layer("Art", true, &format!("{}\n{}{}", square(10, 10), text_object(0), text_object(1)));
     let file = private(&native_with_text(&art, &doc));
-    let open = || crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, crate::NameEncoding::default()).ok();
+    let open = || crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, crate::NameEncoding::default(), Default::default()).ok();
     let (opened, texts, frames) = text_reads(false, open);
     let Some((d, notes)) = opened else { panic!("didn't open without the page") };
     assert_eq!((texts, frames), (1, 1), "{notes:?}");
@@ -6407,7 +6692,7 @@ fn layers_whose_text_document_cannot_be_read_read_it_once_with_the_page() {
     let file = private(&native_with_text(&art, "not a text document"));
     let names = crate::NameEncoding::default();
     let open = || {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, pdf_part(10.0, 86.0), vec![], false, false, 1.0, names)
     };
     let (opened, texts, frames) = text_reads(false, open);
@@ -6434,7 +6719,7 @@ fn an_envelope_of_type_waiting_on_the_page_reads_the_text_once() {
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
     };
     // A PDF part the layers don't draw as: they open alone, after a build with the page and one without.
@@ -6518,7 +6803,7 @@ fn trusted_layers_that_draw_apart_from_the_page_leave_an_envelope_of_type_its_dr
     let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
-    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, true, 1.0, names);
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
@@ -6612,7 +6897,7 @@ fn layers_that_would_open_alone_keep_an_envelope_of_type_live_where_other_art_di
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
     };
     // The layers alone, with the envelope's drawn art: what the page draws.
@@ -6655,7 +6940,7 @@ fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document, trust: bool| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, trust, 1.0, names)
     };
     let (mut page, _, _) = open(pdf_part(80.0, 80.0), false);
@@ -6694,7 +6979,7 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
     };
     // The layers alone, with the drawn art of both envelopes, but the first's: the page draws
@@ -6719,9 +7004,104 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
     assert!(notes.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{notes:?}");
 }
 
-/// An envelope of type whose type a visibility variable binds keeps its drawn art, as one whose type
-/// a text variable binds does: the binding stays the hidden type's, which the live envelope would
-/// take the place of (#3179).
+/// An envelope of type whose type a text variable binds opens live, and the variable binds the type
+/// in its contents, which took the place of the hidden text object the variable library names.
+#[test]
+fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let Some(family) = installed_family() else { return };
+    let doc = type_envelope_text(&family, None);
+    let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
+    let reference = "/XMLUIDREF : (type_x5F_1) ;";
+    let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode("v_text")), ("docRef", XmlValue::Raw(reference))];
+    let declared = [xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let id = named("type_x5F_1").replace("%_", "");
+    let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &id);
+    let art = native_with_text(&(library + &layer("Art", true, &format!("{}\n{envelope}", square(10, 10)))), &doc);
+    let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+    let (envelopes, loose) = envelopes_and_type(&r.document);
+    assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
+    assert!(loose.is_empty(), "{loose:?}");
+    let mut text = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Envelope { content, .. } = &n.kind {
+            text.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id));
+        }
+    });
+    assert_eq!(r.document.variables.objects_of("v_text"), text, "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|n| n.contains("variable bindings")), "{:?}", r.warnings);
+}
+
+/// Text variables bound to the type of two envelopes in a `.ai` whose layers would open alone, where
+/// the page holds the first against the layers: the one whose envelope keeps its drawn art binds
+/// the hidden type put back, and the other the type in the live envelope (#3179).
+#[test]
+fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let Some(family) = installed_family() else { return };
+    let stories = [
+        ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
+        ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
+        ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let declare = |name: &str, id: &str| {
+        let reference = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&reference))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = [declare("v_flux", "flux_x5F_1"), declare("v_hill", "hill_x5F_1")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let drawn = |story| drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, story), 30.0)).0;
+    let id = |name: &str| named(name).replace("%_", "");
+    let art = format!(
+        "u\n{}U\n{}{}",
+        text_object(2),
+        type_envelope_of(0, &arc_keys(0.3), &drawn(0), &id("flux_x5F_1")),
+        type_envelope_of(1, &arc_keys(0.3), &drawn(1), &id("hill_x5F_1"))
+    );
+    let file = private(&native_with_text(&(library + &layer("Art", true, &art)), &doc));
+    let names = crate::NameEncoding::default();
+    let open = |page: Document| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+    };
+    // The page draws nothing where the first envelope is.
+    let (mut page, notes, _) = open(pdf_part(80.0, 80.0));
+    let top = page.layers[0].clone();
+    let first = top
+        .children()
+        .into_iter()
+        .flatten()
+        .filter(|n| matches!(n.kind, NodeKind::Group { .. }))
+        .min_by(|a, b| a.visual_bounds().map_or(f64::MAX, |r| r.y0).total_cmp(&b.visual_bounds().map_or(f64::MAX, |r| r.y0)))
+        .map(|n| n.id)
+        .unwrap_or_else(|| panic!("no drawn art: {notes:?}"));
+    page.remove(first).unwrap();
+    let (d, notes, read) = open(page);
+    assert!(read, "{notes:?}");
+    assert_eq!(envelopes_and_type(&d).0, [vec!["HILL".to_string()]], "{notes:?}");
+    let (mut hidden, mut live) = (vec![], vec![]);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) if t.plain_text() == "FLUX" && !n.visible => hidden.push(n.id),
+        NodeKind::Envelope { content, .. } => live.extend(content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id)),
+        _ => {}
+    });
+    assert_eq!(d.variables.objects_of("v_flux"), hidden, "{notes:?}");
+    assert_eq!(d.variables.objects_of("v_hill"), live, "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
+}
+
+/// An envelope of type whose type a visibility variable binds keeps its drawn art: the binding stays
+/// the hidden type's, since in a live envelope it would show and hide only the type, not the
+/// envelope (#3179).
 #[test]
 fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
@@ -8219,6 +8599,119 @@ fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
     assert_eq!(d.variables.objects_of("v_file"), [n.id], "{notes:?}");
 }
 
+/// An included EPS keeps its linked preview and binding when an image variable binds it.
+#[test]
+fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
+    let declared = vec![xml_node(
+        1,
+        "variable",
+        XmlValue::Str(""),
+        &[("trait", XmlValue::Str("fileref")), ("varName", XmlValue::Unicode("v_file")), ("docRef", XmlValue::Raw("/XMLUIDREF : (eps) ;"))],
+        &[],
+    )];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let place = format!(
+        "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
+         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n\
+         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n\
+         %_/ArtDictionary :\n%_/XMLUID : (eps) ; (AI10_ArtUID) ,\n%_;\n%_\n",
+        "\x7f\0\0\0".repeat(4)
+    );
+    let art = layer("Jig", true, &place);
+    let (bound, notes) = crate::ai_alone(&private(&native(&(library + &art)))).unwrap();
+    let n = &bound.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
+    assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
+    assert_eq!((im.width, im.height), (2, 2));
+    assert_eq!(bound.images[&im.key].mime, "image/png");
+    assert!(bound.images.values().all(|b| b.mime != "application/postscript"));
+    assert_eq!(bound.variables.objects_of("v_file"), [n.id], "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "the preview it shows is noted: {notes:?}");
+    let (unbound, notes) = crate::ai_alone(&private(&native(&art))).unwrap();
+    assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "it draws its bytes: {notes:?}");
+    let converted = &unbound.layers[0].children().unwrap()[0];
+    assert_eq!(converted.id, n.id);
+    let NodeKind::PlacedDocument(p) = &converted.kind else { panic!("{:?} {notes:?}", converted.kind) };
+    assert_eq!(&*unbound.images[&p.key].bytes, eps.as_bytes());
+    assert!(unbound.images[&p.key].proxy.is_none());
+}
+
+/// What reading an included EPS file warns of, such as art left out, is in the open result.
+#[test]
+fn a_placed_eps_read_in_part_warns_of_what_it_leaves_out() {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 60 60\n%%EndComments\n0 0 30 30 rectfill\n0 0 60 60 nosuchoperator\n%%EOF\n";
+    let own = crate::import_names(eps.as_bytes(), true, false, crate::NameEncoding::default()).unwrap().warnings;
+    assert!(!own.is_empty(), "the file read alone warns");
+    for place in [placed_eps_with_preview(eps), placed_eps_with_preview(eps).replace(&placed_eps_preview(), "")] {
+        let (d, notes) = crate::ai_alone(&private(&native(&layer("Jig", true, &place)))).unwrap();
+        let n = &d.layers[0].children().unwrap()[0];
+        assert!(matches!(n.kind, NodeKind::PlacedDocument(_)), "{:?} {notes:?}", n.kind);
+        for w in &own {
+            assert!(notes.contains(&format!("a placed EPS file: {w}")), "{w}: {notes:?}");
+        }
+    }
+}
+
+/// An unreadable included EPS keeps the preview that the linked image can show.
+#[test]
+fn a_placed_eps_with_an_unreadable_program_keeps_its_preview() {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 60 60\n%%EndComments\n0 0 60 60 nosuchoperator\n%%EOF\n";
+    assert!(crate::import_names(eps.as_bytes(), true, false, crate::NameEncoding::default()).is_err());
+    let place = placed_eps_with_preview(eps);
+    let (d, notes) = crate::ai_alone(&private(&native(&layer("Jig", true, &place)))).unwrap();
+    let n = &d.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
+    assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
+    assert_eq!((im.width, im.height), (2, 2));
+    let preview = &d.images[&im.key];
+    assert_eq!(preview.mime, "image/png");
+    assert_eq!(preview.proxy.as_deref(), Some(&*preview.bytes));
+    assert!(d.images.values().all(|b| b.mime != "application/postscript"));
+    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+/// A pattern's included EPS keeps its bytes without waiting for image variable binding.
+#[test]
+fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let place = placed_eps_with_preview(eps);
+    let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{place}E\n%AI3_EndPattern\n");
+    let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
+    let art = &d.pattern("Pic").unwrap().art;
+    assert_eq!(art.len(), 1, "{art:?} {notes:?}");
+    let NodeKind::PlacedDocument(p) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+    assert_eq!(&*d.images[&p.key].bytes, eps.as_bytes());
+    assert_eq!(d.images[&p.key].mime, "application/postscript");
+    assert!(d.images[&p.key].proxy.is_none());
+    assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+
+    // One whose bytes can't be read keeps its preview there too.
+    let broken = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 nosuchoperator\n%%EOF\n";
+    let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{}E\n%AI3_EndPattern\n", placed_eps_with_preview(broken));
+    let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
+    let art = &d.pattern("Pic").unwrap().art;
+    assert!(matches!(&art[..], [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
+    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+/// A placed EPS file at `/files/shape.eps` whose bytes `eps` the data includes, with a 2 × 2 preview.
+fn placed_eps_with_preview(eps: &str) -> String {
+    format!(
+        "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
+         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n{}~\n%AI5_EndPlace\n",
+        placed_eps_preview()
+    )
+}
+
+/// The 2 × 2 preview of [`placed_eps_with_preview`].
+fn placed_eps_preview() -> String {
+    format!("%AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n", "\x7f\0\0\0".repeat(4))
+}
+
 #[test]
 fn a_small_placed_file_goes_where_it_draws_closer_to_the_page() {
     // A 2 × 2 placed file (a small logo on a large page) whose box corner the matrix takes to
@@ -8311,4 +8804,36 @@ fn trusted_editing_data_keeps_an_artboard_taller_than_its_pdf_page() {
     assert!(!read, "default import still rejects the size mismatch: {w:?}");
     let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12000.0, 14400.0), vec![], false, true, 1.0);
     assert!(!read, "the uncapped dimension must still match: {w:?}");
+}
+
+/// The page's "2014" drawn as one piece 20 points across the art, and two text objects "20" and
+/// "14" anchored at `twenty` and `fourteen`, set in the bundled Source Sans 3 at 14 points (a digit
+/// 6.958 points wide) so that where they draw doesn't hang on the fonts installed.
+fn word_of_two_text_objects(fourteen: f64, twenty: f64) -> crate::import::Imported {
+    let stories = [("20\r", 0, (twenty, 8180.0), (0.0, 0.0), 0.0), ("14\r", 0, (fourteen, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (2014) show";
+    import(&eps(page, &art)).unwrap()
+}
+
+/// The page can draw two text objects as one word: "20" and "14" set one after the other come out
+/// of the page as one piece, "2014", that neither spells. The word is the last word of the one
+/// joined to the first word of the one after it, so the page's type is theirs and nothing is noted
+/// as left out.
+#[test]
+fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
+    let r = word_of_two_text_objects(8161.5 + 13.916, 8161.5);
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(texts, ["20", "14"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// The two text objects the other way round ("14" before "20") don't make the page's "2014": its
+/// word keeps the loss note.
+#[test]
+fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
+    let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
+    assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
 }

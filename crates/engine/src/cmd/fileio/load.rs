@@ -74,6 +74,9 @@ pub struct RasterImage {
     /// a DCS file's (nonzero, [`crate::cmd::place::dcs`]), or a PSD or PSB file's (even-odd,
     /// [`psdread::clipping_path`]).
     pub clip: Option<(vectorcraft_geom::PathData, vectorcraft_geom::FillRule)>,
+    /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
+    pub note: Option<String>,
 }
 
 pub(super) fn err(e: impl std::fmt::Display) -> EngineError {
@@ -91,6 +94,9 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     let by_name = readable_format_for_name(name);
     if vectorcraft_affinity::is_affinity(bytes) {
         return format("affinity");
+    }
+    if super::pcraftread::is_pcraft(bytes) {
+        return format("pcraft");
     }
     if super::cdr::is_cdr(bytes) {
         // A template keeps its meaning from the extension.
@@ -262,14 +268,30 @@ fn from_editing_data_alone(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions)
     if !every_page(opened.page_count(), opts) || !opts.layers || !opts.editing_data {
         return None;
     }
-    let private = opened.illustrator_data()?;
-    Some(editing_copy_alone(&private, opts))
+    // A placeholder page's fonts aren't the art's.
+    Some(editing_copy_alone(&decoded_copy(opened)?, opts, Default::default()))
 }
 
-/// [`from_editing_data_alone`] of `private`, the editor's copy already read.
-fn editing_copy_alone(private: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>)> {
-    vectorcraft_eps::ai_alone_with(private, opts.legacy_names)
+/// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
+/// can't be decoded, with `widths`, the widths the file's PDF part gives the characters of its
+/// fonts, which tell installed copies of a font apart ([`vectorcraft_eps::AiLayers::with_page_widths`]).
+fn editing_copy_alone(
+    decoded: &std::result::Result<Vec<u8>, String>,
+    opts: &LoadOptions,
+    widths: vectorcraft_pdf::PageWidths,
+) -> Result<(Document, Vec<String>)> {
+    decoded
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|data| vectorcraft_eps::ai_alone_decoded(data, opts.legacy_names, widths))
         .map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
+}
+
+/// The editor's own copy of its art that `opened` carries, read from its streams one after the
+/// other and decoded as it is read ([`vectorcraft_eps::decode_ai_private`]): the decoded data or why
+/// it can't be decoded, `None` as for [`vectorcraft_pdf::Opened::illustrator_data`].
+fn decoded_copy(opened: &vectorcraft_pdf::Opened) -> Option<std::result::Result<Vec<u8>, String>> {
+    opened.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
 }
 
 /// Does a file opened with `opts` read the editor's own copy of its art: no pages picked, and
@@ -280,16 +302,18 @@ fn reads_editing_copy(opts: &LoadOptions) -> bool {
 
 /// May a file opened with `opts` open from the editor's own copy of its art without its PDF part
 /// being imported ([`vectorcraft_eps::ai_layers_alone`]): it reads the editor's copy, on the pages'
-/// trim boxes (the crop box asked for, as a file with the editor's copy opens on them), with its
-/// type as text?
+/// trim boxes by default, with its type as text?
 fn reads_layers_alone(opts: &LoadOptions) -> bool {
-    reads_editing_copy(opts) && opts.crop == vectorcraft_pdf::CropTo::Crop && opts.text_as != vectorcraft_pdf::TextAs::Outlines
+    reads_editing_copy(opts)
+        && !opts.explicit_crop_box
+        && opts.crop == vectorcraft_pdf::CropTo::Crop
+        && opts.text_as != vectorcraft_pdf::TextAs::Outlines
 }
 
-/// The editor's own copy of its art that `opened` carries (as [`vectorcraft_pdf::illustrator_data`]
-/// reads it), when `opts` read it ([`reads_editing_copy`]).
-fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<Vec<u8>> {
-    reads_editing_copy(opts).then(|| opened.illustrator_data()).flatten()
+/// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
+/// read it ([`reads_editing_copy`]).
+fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<std::result::Result<Vec<u8>, String>> {
+    reads_editing_copy(opts).then(|| decoded_copy(opened)).flatten()
 }
 
 /// A `.ai`, or a PDF saved with the editing data, whose PDF part can't be read (`e`, the import's
@@ -301,8 +325,12 @@ fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<
     if opts.pages.is_some() || !opts.layers || !opts.editing_data {
         return Err(e);
     }
-    let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part(bytes, opts.password.as_deref())
-        .and_then(|private| private.map(|p| vectorcraft_eps::ai_alone_on_page(&p.data, p.trim, p.user_unit, opts.legacy_names)).transpose());
+    let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
+        vectorcraft_eps::decode_ai_private(private)
+    })
+    .and_then(|private| {
+        private.map(|p| p.data.and_then(|data| vectorcraft_eps::ai_alone_on_page_decoded(&data, p.trim, p.user_unit, opts.legacy_names))).transpose()
+    });
     match read {
         Ok(Some((doc, warnings))) => {
             let notes =
@@ -443,8 +471,8 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
-            // Saved with Preserve Editing: the document it carries, unless some pages are picked.
-            let editing = (opts.pages.is_none() && opts.native)
+            // Restore the preserved document when opening all pages at their original size.
+            let editing = (opts.pages.is_none() && opts.native && !opts.explicit_crop_box)
                 .then(|| opened.as_ref().ok().and_then(|o| o.editing()))
                 .flatten()
                 .map(|e| (e.intact, move || Some(e.data)));
@@ -453,6 +481,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 Err(e) => Err(err(e)),
             };
             let mut read = restore_or_import(editing, || {
+                // The widths the PDF part gives the characters of its fonts, which tell installed
+                // copies of a font apart: read once, when the editing copy is.
+                let page_widths = std::cell::OnceCell::new();
+                let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
                 // Type all from the text document and nothing that needs the PDF part: the layers
                 // alone, the PDF part not imported. Else what was read of the layers is kept for
                 // reading them with the PDF part.
@@ -460,7 +492,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
                     let pages = o.trim_pages();
-                    match vectorcraft_eps::ai_layers_alone(&private, &pages.sizes, pages.user_unit, opts.legacy_names) {
+                    match vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths()) {
                         Ok((mut doc, warnings)) => {
                             doc.setup.bleed = pages.bleed;
                             editing_data = true;
@@ -482,13 +514,13 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // decoded draws nothing either): its notes are at most the page's own.
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         let copy_alone = || match &private {
-                            Some(private) => Some(editing_copy_alone(private, opts)),
+                            Some(private) => Some(editing_copy_alone(private, opts, widths())),
                             None if layers.is_some() => {
-                                opened.as_ref().ok().and_then(|o| editing_copy(o, opts)).map(|p| editing_copy_alone(&p, opts))
+                                opened.as_ref().ok().and_then(|o| editing_copy(o, opts)).map(|p| editing_copy_alone(&p, opts, widths()))
                             }
                             None => None,
                         };
-                        let alone = (r.only_text || empty)
+                        let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)
                             .flatten()
                             .and_then(|read| read.ok())
@@ -496,7 +528,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
-                                let layers = layers.or_else(|| private.as_deref().map(vectorcraft_eps::AiLayers::decode));
+                                let layers = layers.or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())));
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
                             }
                         };
@@ -524,9 +556,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // A restored document opens on the artboard that the editing copy beside it names as
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
-                && let Some(private) = opened.as_ref().ok().and_then(|o| o.illustrator_data())
+                && let Some(Ok(data)) = opened.as_ref().ok().and_then(decoded_copy)
             {
-                read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard(&private, &read.0);
+                read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
             }
             read
         }
@@ -566,6 +598,14 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
             Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
         },
+        // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
+        // with a note that says so.
+        "pcraft" => {
+            let mut img = raster_image(bytes)?;
+            img.blob = crate::cmd::links::readable_and_kept(img.blob, true, false)?;
+            let note = img.note.take();
+            (image_doc(&title, img)?, note.into_iter().collect(), false)
+        }
         _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
@@ -627,6 +667,8 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         doc.title = title;
     }
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
+    // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
+    warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     Ok(Loaded { doc, format, warnings, restored, converted, preview_only, editing_data, native_pdf_compatible })
 }
 
@@ -884,14 +926,16 @@ impl ReadFile {
         if self.rest.is_none() {
             return Ok(());
         }
+        // One snapshot of the working settings serves the reply and the policies.
+        let working = vectorcraft_color::cms::working_settings();
         // The question the answer was given to, for the reply's `profileChoice`.
-        let question = crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &vectorcraft_color::cms::working_settings());
+        let question = crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &working);
         let answered = match (&self.choice, &question) {
             (Some(c), Some(q)) if c.issue() == q.issue => Some(json!({ "issue": q.issue.id(), "model": q.to_json()["model"], "choice": c.id() })),
             _ => None,
         };
         // A failure leaves the file waiting, unchanged.
-        let (notes, changed) = crate::cmd::colormgmt::apply_open_policies_choosing(&mut self.loaded.doc, self.choice.as_ref())?;
+        let (notes, changed) = crate::cmd::colormgmt::apply_open_policies_choosing(&mut self.loaded.doc, self.choice.as_ref(), &working)?;
         let Some(rest) = self.rest.take() else { return Ok(()) };
         self.answered = answered;
         self.loaded.warnings.extend(notes);
@@ -1134,8 +1178,13 @@ pub(crate) fn size_note(bytes: &[u8]) -> Option<String> {
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
-/// it) is read with that path.
+/// it) is read with that path. An opaque RGB TIFF can recover transparency from a single
+/// Photoshop layer when that layer reproduces its stored composite over white.
+/// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
+    if super::pcraftread::is_pcraft(bytes) {
+        return super::pcraftread::image(bytes);
+    }
     let ppi = super::ppi::resolution(bytes);
     if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(bytes) {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
@@ -1224,7 +1273,19 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
                 if pixels.saturating_mul(per_pixel) > MAX_RASTER_ALLOC || pixels * 4 > MAX_RASTER_ALLOC {
                     return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
                 }
-                let (img, profile) = vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                let (img, profile) = if f.id == "tiff" {
+                    let ((img, profile), photoshop) =
+                        vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                    let restored = match (&img, photoshop.as_ref()) {
+                        (image::DynamicImage::ImageRgb8(flat), Some(photoshop)) => {
+                            psdread::tiff_layer_transparency(flat, &photoshop.layers, photoshop.image_resources.as_deref(), MAX_RASTER_ALLOC)
+                        }
+                        _ => None,
+                    };
+                    (restored.map_or(img, image::DynamicImage::ImageRgba8), profile)
+                } else {
+                    vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
+                };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
                 // read by the TIFF reader, as before.
                 icc = match f.id {
@@ -1277,6 +1338,18 @@ pub(super) fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, 
     stored(png, "image/png", size, ppi)
 }
 
+/// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose
+/// pixels as RGBA need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
+pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
+    let (w, h) = (img.width(), img.height());
+    if u64::from(w) * u64::from(h) * 4 > MAX_RASTER_ALLOC {
+        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
+    }
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    stored(png, "image/png", (w, h), None)
+}
+
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]
 /// reads, as the `textureImage` Glass stores ([`LoadedTexture::to_stored`]). The pixels are decoded
 /// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717); a CMYK image
@@ -1319,7 +1392,7 @@ fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: 
     }
     let blob = ImageBlob::new(mime, bytes);
     let clip = image_clip(&blob).map(|path| (path, vectorcraft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip })
+    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
@@ -1402,7 +1475,12 @@ pub(crate) fn preview_with_clip(mut blob: ImageBlob) -> ImageBlob {
 /// An image as a document of its physical size at the resolution it declares (as Place sizes it;
 /// 72 ppi, 1 px = 1 pt, when it declares none), the image named after the file.
 pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
-    let RasterImage { key, blob, width, height, ppi, clip } = raster_image(bytes)?;
+    image_doc(name, raster_image(bytes)?)
+}
+
+/// [`raster_doc`] of an image already read.
+fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
+    let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
     let layer = d.layers[0].id;

@@ -74,6 +74,7 @@ mod windows_cores;
 mod windows_display_size;
 mod windows_stylus;
 mod windows_symbol_chars;
+mod windows_wintab;
 mod xwayland;
 
 use std::sync::{Arc, Mutex};
@@ -89,7 +90,7 @@ use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::{TitleBarPref, decide_for};
 use craft::window::restore::Store;
-use craft::window::system::SystemWindows;
+mod window_system;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -110,6 +111,32 @@ use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
 /// The window's size when no saved placement overrides it, and the smallest it may be, in points.
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
 const MIN_SIZE: [f32; 2] = [800.0, 500.0];
+
+/// Apply the saved main-window placement before the first frame. On a first launch the
+/// framework maximizes the window when its default size would not fit the current screen.
+fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
+    use craft::behavior::placement::{Defaults, Placement, place};
+    use winit::dpi::{LogicalSize, PhysicalPosition};
+
+    let (monitors, home) = window_system::monitor_layout(window);
+    let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
+    let saved = store.get(craft::window::restore::MAIN).or_else(|| {
+        let old = legacy?;
+        let mut placement = Placement::new(old.size, window.scale_factor() as f32);
+        placement.position_px = old.pos;
+        placement.maximized = old.maximized;
+        placement.repaired()
+    });
+    let placement = place(saved.as_ref(), &monitors, home, &defaults);
+    if let Some([x, y]) = placement.position_px {
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+    let [width, height] = placement.normal.size;
+    let _ = window.request_inner_size(LogicalSize::new(width, height));
+    if placement.maximized {
+        window.set_maximized(true);
+    }
+}
 
 /// The window, Dock, taskbar and app-switcher icon (`assets/app-icon/`, see its README). macOS gets
 /// the version with Apple's transparent margin; elsewhere the full-bleed tile. The app ID matches
@@ -371,6 +398,12 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
         log::info!("opening the window through XWayland (Preferences › Performance › Linux Display Server)");
     }
     true
+}
+
+/// The docking runtime needs the backend the desktop window is opened on.
+fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
+    let backend = if forced_to_x11 { Backend::X11 } else { detected };
+    ShellInfo::current().backend(backend)
 }
 
 /// The nightly channel this build is, as a string for the log.
@@ -665,7 +698,12 @@ fn main() -> std::process::ExitCode {
     // A window forced onto XWayland runs on X11, whose window manager draws the frame: the
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
-    let shell_info = if forced_to_x11 { ShellInfo::current().backend(Backend::X11) } else { ShellInfo::current() };
+    let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
+    // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
+    // beside it (#2450, #5311).
+    let wayland = shell_info.backend == Backend::Wayland;
+    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
+    let shell_info = shell_info.caps(caps);
     let titlebar_pref =
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
     let decision = decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, titlebar_pref);
@@ -781,9 +819,13 @@ fn main() -> std::process::ExitCode {
             Box::new(move |cc| {
                 let ctx = &cc.egui_ctx;
                 let winit_window = cc.winit_window().cloned();
-                let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
+                let placement = placement_store();
+                if let Some(window) = &winit_window {
+                    restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
+                }
+                let spec = InstallSpec::new(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())))
                     .app_id(vectorcraft_ui_egui::os_window::app_id())
-                    .placement(Arc::new(Mutex::new(placement_store())))
+                    .placement(Arc::new(Mutex::new(placement)))
                     .frame(decision);
                 let spec = match start_pen(&winit_window) {
                     Some(pen) => spec.pen(pen),
@@ -798,7 +840,7 @@ fn main() -> std::process::ExitCode {
                 };
                 let (files, file_panels) = file_service(wake, folders);
                 let files = Arc::new(files);
-                craft::host::Host::builder(AppInfo {
+                let host = craft::host::Host::builder(AppInfo {
                     id: vectorcraft_ui_egui::os_window::SETTINGS_APP_ID,
                     name: vectorcraft_ui_egui::os_window::name(),
                     version: vectorcraft_ui_egui::os_window::version(),
@@ -806,7 +848,8 @@ fn main() -> std::process::ExitCode {
                 .i18n(vectorcraft_ui_egui::i18n::shared())
                 .settings(Arc::new(settings.clone()))
                 .files(files.clone())
-                .install(ctx);
+                .build();
+                host.clone().install(ctx);
                 let mut session = Session::new();
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
@@ -823,12 +866,15 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_plugin_store(&mut session);
                 // File › Scripts lists the scripts of the Scripts folder next to the preferences.
                 prefs_dir::attach_scripts_dir(&mut session);
+                // The startup scripts are in the Startup Scripts folder next to the preferences.
+                prefs_dir::attach_startup_scripts_dir(&mut session);
                 // File Info's metadata templates live in their own folder next to the preferences.
                 prefs_dir::attach_metadata_templates_dir(&mut session);
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
@@ -976,6 +1022,9 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
+                // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
+                // now, as the person's own; in Safe Mode they wait for the choice that ends it.
+                file_access::unconfined(|| vectorcraft_ui_egui::script_runs::run_at_launch(&mut app));
                 // The first frame is due from now (`gpu::watch_first_frame`).
                 #[cfg(feature = "wgpu")]
                 created.ready();
@@ -1026,20 +1075,6 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
-}
-
-/// Tests only: while a test starts another program, the child briefly holds a copy of every file
-/// this process has open, until it runs that program. A file lock held through such a copy outlives
-/// its own handle, so a GPU start test that released the start file and opened it again found it
-/// still locked, as if another copy of the app were running, and failed. A test that starts a
-/// program holds its write side; a test that depends on the start file's lock holds [`no_spawns`].
-#[cfg(all(test, feature = "wgpu"))]
-static CHILD_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// Held by a test that releases a locked file and opens it again (see [`CHILD_SPAWN`]).
-#[cfg(all(test, feature = "wgpu"))]
-fn no_spawns() -> std::sync::RwLockReadGuard<'static, ()> {
-    CHILD_SPAWN.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(all(test, feature = "wgpu"))]

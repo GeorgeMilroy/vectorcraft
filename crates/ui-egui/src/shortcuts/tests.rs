@@ -80,6 +80,33 @@ fn idle(app: &mut VectorcraftApp, ctx: &egui::Context, n: usize) {
     }
 }
 
+/// A focused document canvas must use the app's artboard fit, whose zoom may exceed 100%.
+#[test]
+fn command_zero_fits_the_active_artboard_when_the_canvas_has_focus() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 120, "height": 80, "artboards": 2})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    let ctx = ready(&mut app);
+    app.view_mut().unwrap().artboard = 1;
+
+    app.run("view.fitArtboard", json!({})).unwrap();
+    idle(&mut app, &ctx, 12);
+    let fitted = app.view().unwrap();
+    let (zoom, center) = (fitted.zoom, fitted.center);
+    assert!(zoom > 1.0, "this artboard has room to grow past actual size: {zoom}");
+
+    app.run("view.setZoom", json!({"zoom": 50})).unwrap();
+    idle(&mut app, &ctx, 12);
+    focus_canvas(&mut app, &ctx);
+    assert!(app.view().unwrap().zoom < 1.0);
+    key_frame(&mut app, &ctx, tap(Key::Num0, cmd()));
+    idle(&mut app, &ctx, 12);
+
+    let fitted = app.view().unwrap();
+    assert!((fitted.zoom - zoom).abs() < 1e-6, "shortcut zoom {} should match the menu fit {zoom}", fitted.zoom);
+    assert_eq!(fitted.center, center, "fit the active artboard, not the whole document");
+}
+
 /// An app with a 200 × 200 document whose window has drawn its first frame, which builds the keymap the shortcut
 /// commands edit.
 fn new_app() -> VectorcraftApp {
@@ -1831,6 +1858,7 @@ fn a_filter_plugin_row_translates_its_path_and_not_its_name() {
         group: "Object › Plug-ins".into(),
         is_tool: false,
         shows_key: false,
+        english: None,
     };
     let path = format!("{} › {}", crate::i18n::tr(zh, "Object"), crate::i18n::tr(zh, "Plug-ins"));
     let (filter, command) = (crate::shortcut_editor::shown_name(&entry("plugin:a.b")), crate::shortcut_editor::shown_name(&entry("object.group")));
@@ -1838,4 +1866,27 @@ fn a_filter_plugin_row_translates_its_path_and_not_its_name() {
     assert_ne!(path, "Object › Plug-ins");
     assert_eq!(filter, format!("{path} › Group"));
     assert_eq!(command, format!("{path} › {}", crate::i18n::tr(zh, "Group")));
+}
+
+/// A UI command whose params are all optional and that no item of the menu bar runs can be given a
+/// key: Keyboard Shortcuts lists it, and the key opens its dialog or says in the status bar why it
+/// cannot.
+#[test]
+fn a_key_runs_a_ui_command_whose_params_are_all_optional() {
+    for id in crate::shortcut_editor::KEY_ONLY_UI {
+        let mut app = app_with_a_selected_rectangle();
+        let listed = app.run("shortcuts.list", json!({"query": id})).unwrap();
+        assert!(listed.as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == id)), "{id} is listed: {listed}");
+        // Rename edits the name in place and Color Picker… opens the framework's picker; other tests
+        // check what they open.
+        if ["ui.rename", "ui.colorPicker"].contains(&id) {
+            continue;
+        }
+        let ctx = ready(&mut app);
+        bind(&mut app, id, "Cmd+Alt+Shift+F12");
+        app.ui.status.clear();
+        key_frame(&mut app, &ctx, tap(Key::F12, cmd() | Modifiers::ALT | Modifiers::SHIFT));
+        key_frame(&mut app, &ctx, vec![]);
+        assert!(dialog_kind(&app).is_some() || !app.ui.status.is_empty(), "{id}: the key opens a dialog or reports why not");
+    }
 }

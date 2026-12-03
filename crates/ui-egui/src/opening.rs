@@ -53,6 +53,7 @@ pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
         || !app.plugin_runs.running.is_empty()
         || !app.placing.pending.is_empty()
         || !app.trace_runs.running.is_empty()
+        || crate::retype_runs::any_running(app)
 }
 
 /// Does opening happen off the UI thread here? Not on wasm (no threads), in unit tests (they look
@@ -148,7 +149,7 @@ fn track(app: &mut VectorcraftApp, path: &str, done: Receiver<Result<ReadFile, S
 /// May the active document change now ([`poll`])?
 pub(crate) fn may_switch(app: &VectorcraftApp) -> bool {
     let s = &app.session;
-    !(app.any_dialog_open() || crate::dialogs::missing_fonts::waiting(app) || s.in_interaction() || (s.tool_busy() && s.pointer_held()))
+    !(app.asking_dialog_open() || crate::dialogs::missing_fonts::waiting(app) || s.in_interaction() || (s.tool_busy() && s.pointer_held()))
 }
 
 /// Open the files that are ready (each frame). Not while a dialog is open: a document that opens

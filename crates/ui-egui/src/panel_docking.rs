@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use craft::behavior::{Axis, DockSide, IconId};
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, Tracked};
+use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
     ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, HidePanels,
     PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
@@ -68,6 +68,8 @@ pub(crate) struct Runtime {
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
     rails: Tracked<BTreeSet<PanelKey>>,
+    /// The panels kept when Home hides the floating Tools palette.
+    home_panels: Option<Tracked<BTreeSet<PanelKey>>>,
     /// What each tool rail of the layout reads across passes, by its panel.
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
@@ -155,6 +157,12 @@ fn rail_owner_among(toolbars: impl Iterator<Item = u32>, id: &str) -> Option<Own
 /// canvas, and at the end edge the Properties · Layers · Libraries column and the icon column.
 /// Each of `fronts` comes to the front of the group that holds it.
 pub(crate) fn default_workspace(fronts: &[&str]) -> Workspace<String> {
+    builtin_workspace(fronts, 1)
+}
+
+/// [`default_workspace`] with the Tools panel laying its tools out in `tools_steps` columns, as a
+/// built-in workspace defines it.
+pub(crate) fn builtin_workspace(fronts: &[&str], tools_steps: u16) -> Workspace<String> {
     let mut placed: Vec<String> = Vec::new();
     let mut group = |ids: &[&str]| {
         let fresh: Vec<String> = ids.iter().filter(|id| registered(id) && !placed.iter().any(|p| p == *id)).map(|id| (*id).to_owned()).collect();
@@ -168,7 +176,7 @@ pub(crate) fn default_workspace(fronts: &[&str]) -> Workspace<String> {
     if !icons.is_empty() {
         columns.push(Column::new(icons).with_iconic(true));
     }
-    let tools = Column::new(vec![Group::new(vec![crate::toolbar::TOOLS.to_owned()], 0)]).with_steps(1);
+    let tools = Column::new(vec![Group::new(vec![crate::toolbar::TOOLS.to_owned()], 0)]).with_steps(tools_steps);
     let centre = Node::split(Axis::X, BESIDE_DOCK, Node::tabs(vec![CANVAS.to_owned()], 0), Node::dock(DockEdge::End, columns));
     let root = Node::split(Axis::X, BESIDE_DOCK, Node::dock(DockEdge::Start, vec![tools]), centre);
     Workspace::new(Layout::new(Some(root), Vec::new()))
@@ -220,20 +228,23 @@ fn settle(app: &mut VectorcraftApp) {
 /// last pass left it, and Presentation Mode is off? With no window yet nothing hides them.
 pub(crate) fn panels_shown(app: &VectorcraftApp) -> bool {
     let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
-    !chrome.hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
+    !chrome.hidden && !chrome.chrome_hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
 }
 
 /// Whether Tab hides the main window's panels, toolbars and Control bar (Shift+Tab leaves the
 /// toolbars).
 pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
-    app.ui_ctx.as_ref().is_some_and(|ctx| chrome_state(ctx, egui::ViewportId::ROOT).hidden)
+    app.ui_ctx.as_ref().is_some_and(|ctx| {
+        let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
+        chrome.hidden || chrome.chrome_hidden
+    })
 }
 
 /// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
 pub(crate) fn show_panels(app: &VectorcraftApp) {
     let Some(ctx) = &app.ui_ctx else { return };
     let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
-    if chrome.hidden || chrome.panels_hidden {
+    if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
     }
 }
@@ -267,7 +278,7 @@ fn dock_columns(layout: &Layout<String>) -> Vec<&Column<String>> {
 }
 
 /// The columns of the dock on `edge`, from the window edge inwards; none when that edge has no dock.
-fn edge_columns(layout: &Layout<String>, edge: DockEdge) -> &[Column<String>] {
+pub(crate) fn edge_columns(layout: &Layout<String>, edge: DockEdge) -> &[Column<String>] {
     let dock = layout.dock_path(edge).and_then(|path| node_at(layout.root.as_ref()?, &path));
     match dock {
         Some(Node::Dock { columns, .. }) => columns,
@@ -310,10 +321,14 @@ pub(crate) fn floating_window<'a>(layout: &'a Layout<String>, panel: &str) -> Op
 /// The top left a new floating window `height` tall takes beside the window floated last: a cascade
 /// step from it, inside the float space. None while nothing floats.
 pub(crate) fn cascaded_float_origin(app: &VectorcraftApp, height: f32) -> Option<egui::Pos2> {
-    let last = layout_of(&app.ui).floating.last()?.rect;
     let space = command_space(app);
     let size = egui::vec2(space.default_size.x, height);
-    Some(craft::behavior::placement::cascade(last, size, space.area, space.inset).min)
+    cascaded_float_rect(layout_of(&app.ui), &space, size).map(|rect| rect.min)
+}
+
+fn cascaded_float_rect(layout: &Layout<String>, space: &FloatSpace<String>, size: egui::Vec2) -> Option<egui::Rect> {
+    let last = layout.floating.last()?.rect;
+    Some(craft::behavior::placement::cascade(last, size, space.area, space.inset))
 }
 
 /// Is `panel` showing: in front of its group and not in a column collapsed to icons, or in the
@@ -510,6 +525,22 @@ fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
         .find(|group| group.panels.iter().any(|p| p == panel))
         .and_then(|group| group.active_panel())
         .map(|front| front.to_string())
+}
+
+/// The actions that expand each floating window the pass made from part of a column collapsed to
+/// icons, so a group or tab dragged out of an icon column floats as an expanded panel with its tabs
+/// in the window. A whole icon column floated stays collapsed.
+fn floated_from_icons(before: &Layout<String>, after: &Layout<String>) -> Vec<Action<String>> {
+    after
+        .floating
+        .iter()
+        .filter(|window| window.column.iconic && !before.floating.iter().any(|old| old.id == window.id))
+        .filter_map(|window| {
+            let first = window.panels().next()?;
+            let (_, column) = column_of(before, first)?;
+            (column.iconic && column.panels().count() > window.panels().count()).then(|| Action::set_iconic(first.clone(), false))
+        })
+        .collect()
 }
 
 /// Show `panel` as `window.panel` does, but leave it be when it can be seen already ([`visible`]):
@@ -933,7 +964,8 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
         (Some(mate), _) => vec![Action::open_at(id, (*mate).to_owned(), DockPlacement::tab(None))],
         (None, true) => vec![Action::open(id, first_dock_panel(layout, panel))],
         (None, false) => {
-            let rect = space.place(space.size_of(&DragUnit::Panel(id.clone()), None));
+            let size = space.size_of(&DragUnit::Panel(id.clone()), None);
+            let rect = cascaded_float_rect(layout, space, size).unwrap_or_else(|| space.place(size));
             vec![Action::float(id, rect)]
         }
     }
@@ -1113,14 +1145,18 @@ pub(crate) fn place_floating(app: &mut VectorcraftApp, panel: &str, pos: egui::P
     }
     // A rail's window is a stepped column, which the dock fits to the rail's grid; it keeps the steps it had.
     let steps = is_rail(&id).then(|| column_of(layout, &id).and_then(|(_, column)| column.steps).unwrap_or(1));
-    actions.push(match floating_window(layout, &id) {
-        Some(window) if window.panels().count() == 1 => Action::move_floating(id.clone(), rect),
-        _ => Action::float(id.clone(), rect),
-    });
+    let ctx = app.ui_ctx.clone();
+    match floating_window(layout, &id) {
+        // An open OS window moves with its window: the dock keeps it where its record says.
+        Some(window) if window.panels().count() == 1 => {
+            actions.push(Action::move_floating(id.clone(), rect));
+            actions.extend(native_moved(ctx.as_ref(), window, rect));
+        }
+        _ => actions.push(Action::float(id.clone(), rect)),
+    }
     if let Some(steps) = steps {
         actions.push(Action::set_column_steps(id, steps));
     }
-    let ctx = app.ui_ctx.clone();
     apply(app, ctx.as_ref(), actions).map(drop)
 }
 
@@ -1192,9 +1228,10 @@ impl PanelSpecs<String> for Specs {
         if panel == CANVAS {
             return spec.canvas();
         }
+        // A toolbar's column is as wide as its grid's steps; every other panel is at least PANEL_MIN_WIDTH wide.
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
-            None => spec,
+            None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, 0.0))),
         };
         let icon = crate::state::rail_panel(panel).map(|p| p.2).or_else(|| crate::panels::library_panel::parse(panel).map(|_| "library"));
         match icon {
@@ -1250,6 +1287,10 @@ impl DockPanels<String> for Panels<'_> {
         // A rail shares its column with nothing, so its group is the rail alone. Its view draws
         // the Edit Toolbar drawer while the drawer targets it.
         let owner = panels.iter().find_map(|p| rail_owner(&self.app.ui, p))?;
+        // A floating toolbar's OS window runs a pass of its own, as a floating panel's does.
+        if matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            crate::shortcuts::leave_to_labels(self.app, ui.ctx());
+        }
         Some(crate::toolbar::rail_view(self.app, ui, owner, at, cx))
     }
 
@@ -1324,9 +1365,24 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     // The specs and rails leave the app for the pass, which lends the app to the panel bodies.
     let specs = std::mem::take(&mut app.dock_rt.specs);
     let rails = std::mem::take(&mut app.dock_rt.rails);
-    // The rails are what Shift+Tab keeps; while the panels show, the area hides none.
+    // Home leaves a floating Tools palette out of the frame without changing its saved placement.
+    // Shift+Tab can still restrict the other visible panels to rails.
+    let mut home_panels = app.dock_rt.home_panels.take();
     let hide = if presenting {
         HidePanels::All
+    } else if crate::menus::home_showing(app) && floating_window(workspace.layout(), "tools").is_some() {
+        let kept = workspace
+            .layout()
+            .panels()
+            .into_iter()
+            .filter(|panel| panel.as_str() != "tools" && (!keeps_tools || is_rail(panel)))
+            .map(PanelKey::of)
+            .collect();
+        let home_panels = home_panels.get_or_insert_with(Tracked::default);
+        if **home_panels != kept {
+            home_panels.edit(|panels| *panels = kept);
+        }
+        HidePanels::Except(home_panels)
     } else if keeps_tools {
         HidePanels::Except(&rails)
     } else {
@@ -1357,14 +1413,22 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     };
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
+    app.dock_rt.home_panels = home_panels;
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced.
+    let mut expand = Vec::new();
     if app.ui.dock_workspace.revision() == revision {
-        app.ui.dock_workspace = workspace;
+        let before = std::mem::replace(&mut app.ui.dock_workspace, workspace);
+        expand = floated_from_icons(before.layout(), layout_of(&app.ui));
     }
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {
         app.ui.open_panel = flyout;
+    }
+    if !expand.is_empty()
+        && let Err(error) = apply(app, None, expand)
+    {
+        app.status(error);
     }
     if output.error.is_some() {
         Arc::make_mut(&mut app.ui.dock_workspace).replace(default_workspace(&[]));

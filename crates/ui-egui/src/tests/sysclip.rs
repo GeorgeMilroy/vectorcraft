@@ -398,6 +398,90 @@ fn our_own_copy_pastes_the_lossless_internal_clipboard() {
     assert!(matches!(pasted(&app)[0].kind, NodeKind::Path { .. }));
 }
 
+/// SVG markup of three closed paths, a group of two more and a compound path with a hole: five
+/// objects.
+fn closed_paths_svg() -> String {
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">"#);
+    for x in [10, 20, 30] {
+        svg.push_str(&format!(r##"<path d="M{x} 10h4v4h-4z" fill="#336699"/>"##));
+    }
+    svg.push_str(r#"<g><path d="M200 200h2v2h-2z"/><path d="M204 200h2v2h-2z"/></g>"#);
+    svg.push_str(r#"<path fill-rule="evenodd" d="M210 200h6v6h-6zM212 202h2v2h-2z"/></svg>"#);
+    svg
+}
+
+/// Paste the objects of [`closed_paths_svg`] from another app and select them all → their count.
+fn paste_closed_paths(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) -> usize {
+    copy_elsewhere(board, vec![(SVG, closed_paths_svg().into_bytes())]);
+    run(app, "edit.paste", json!({}));
+    run(app, "select.all", json!({}));
+    let objects = count(app);
+    assert_eq!(app.session.active().unwrap().selection.objects.len(), objects);
+    objects
+}
+
+/// A Copy or Cut whose formats can't be written to the system clipboard (another app holds it
+/// open, or refuses the write) stays what every Paste command takes while nothing else is copied,
+/// also when its formats have no text; the clipboard's older text does not replace it, and a paste
+/// into text takes the copy's text, or nothing. A later copy in another app still wins. A later copy is
+/// noticed only when it changes the clipboard's text, so when the clipboard held only a picture,
+/// or could not be read (another app holds it open), Paste takes what the clipboard holds.
+#[test]
+fn a_copy_the_system_clipboard_refused_still_pastes_the_copied_art() {
+    type Fail = fn(&Arc<Mutex<Board>>, bool);
+    // Case, Copy or Cut, how the write fails, On Copy: Include SVG Code, the other app's copy
+    // before it is a picture, Paste takes the copied art.
+    let cases: [(&str, &str, Fail, bool, bool, bool); 5] = [
+        ("refused", "edit.cut", refuse_writes, true, false, true),
+        ("refused, no text", "edit.cut", refuse_writes, false, false, true),
+        ("refused copy", "edit.copy", refuse_writes, true, false, true),
+        ("locked", "edit.cut", lock, true, false, false),
+        ("refused, over a picture", "edit.cut", refuse_writes, true, true, false),
+    ];
+    let pastes =
+        ["edit.paste", "edit.pasteInFront", "edit.pasteInBack", "edit.pasteInPlace", "edit.pasteOnAllArtboards", "edit.pasteWithoutFormatting"];
+    for (case, op, fail, svg_text, over_picture, kept) in cases {
+        let (mut app, board) = app();
+        run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": svg_text}));
+        let objects = paste_closed_paths(&mut app, &board);
+        if over_picture {
+            copy_elsewhere(&board, vec![(PNG, blue_png())]);
+        } else {
+            copy_elsewhere(&board, vec![(TEXT, b"Words another app copied".to_vec())]);
+        }
+        fail(&board, true);
+        run(&mut app, op, json!({}));
+        background::wait_all(&mut app);
+        fail(&board, false);
+        assert!(app.ui.status.starts_with("Couldn't copy to the system clipboard"), "{case}: {}", app.ui.status);
+        let left = if op == "edit.cut" { 0 } else { objects };
+        assert_eq!(count(&app), left, "{case}");
+        if !kept {
+            run(&mut app, "edit.paste", json!({}));
+            match &pasted(&app)[0].kind {
+                NodeKind::Image { .. } => assert!(over_picture, "{case}: the picture"),
+                NodeKind::Text(t) => assert_eq!((over_picture, t.plain_text().as_str()), (false, "Words another app copied"), "{case}"),
+                kind => panic!("{case}: not what the clipboard holds: {kind:?}"),
+            }
+            continue;
+        }
+        let text = app.written_clipboard_text();
+        assert_eq!(text.is_some(), svg_text, "{case}: a paste into text takes the copy's text, or nothing: {text:?}");
+        assert!(text.is_none_or(|t| t.contains("<svg")), "{case}: the copy's text");
+        for (i, paste) in pastes.into_iter().enumerate() {
+            run(&mut app, paste, json!({}));
+            let p = pasted(&app);
+            assert_eq!(p.len(), objects, "{case}, {paste}: the copied art, not the other app's copy");
+            assert!(p.iter().all(|n| !matches!(n.kind, NodeKind::Text(_) | NodeKind::Image { .. })), "{case}, {paste}");
+            assert_eq!(count(&app), left + objects * (i + 1), "{case}, {paste}");
+        }
+        copy_elsewhere(&board, vec![(TEXT, b"Newer words".to_vec())]);
+        run(&mut app, "edit.paste", json!({}));
+        let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("{case}: not the newer copy") };
+        assert_eq!(t.plain_text(), "Newer words", "{case}");
+    }
+}
+
 /// Copy returns before the system clipboard's formats are made: the background worker makes them
 /// (here after another Copy's) and they are written when it is done. A paste meanwhile takes what
 /// was copied, and neither the status bar nor `ui.inspect` shows the work.
@@ -654,6 +738,62 @@ fn the_menus_paste_into_a_field_waits_for_the_formats() {
     background::wait_all(&mut app);
 }
 
+/// The Edit menu's Paste into a text field after a Copy whose formats have no text (On Copy:
+/// Include SVG Code off) and could not be written: the field takes nothing, not the text another
+/// app left on the clipboard, and the copied art is not pasted onto the canvas.
+#[test]
+fn the_menus_paste_into_a_field_after_a_refused_textless_copy_takes_nothing() {
+    let (mut app, board) = app();
+    run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+    let rect = run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [rect]}));
+    copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    refuse_writes(&board, true);
+    run(&mut app, "edit.copy", json!({}));
+    background::wait_all(&mut app);
+    refuse_writes(&board, false);
+    let objects = count(&app);
+    // A text field with the keyboard; in the second frame Paste is chosen from the menu.
+    let (ctx, id, mut field) = (crate::testing::ui_context(), egui::Id::unique("field"), String::new());
+    for paste in [false, true] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if paste {
+                craft::ui::runtime::commands::fire(ui.ctx(), "edit.paste", craft::ui::runtime::commands::FireSource::Menu);
+                for fired in &craft::ui::runtime::frame::take_output(ui.ctx()).fired {
+                    crate::shortcuts::run_fired(&mut app, ui.ctx(), fired);
+                }
+            }
+            ui.add(egui::TextEdit::singleline(&mut field).id(id)).request_focus();
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(field, "", "the field takes nothing");
+    assert_eq!(count(&app), objects, "nothing is pasted onto the canvas");
+}
+
+/// A Copy whose formats could not be written stops being what Paste takes once different text is
+/// seen on the clipboard: when another app later puts the older text back, Paste takes that text,
+/// not the copied art.
+#[test]
+fn a_refused_copy_stays_replaced_when_the_older_text_comes_back() {
+    let (mut app, board) = app();
+    let rect = run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [rect]}));
+    copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    refuse_writes(&board, true);
+    run(&mut app, "edit.copy", json!({}));
+    background::wait_all(&mut app);
+    refuse_writes(&board, false);
+
+    copy_elsewhere(&board, vec![(TEXT, b"New".to_vec())]);
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("New"));
+    copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("Old"), "a paste into text");
+    run(&mut app, "edit.paste", json!({}));
+    let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("the copied art, not the clipboard's text") };
+    assert_eq!(t.plain_text(), "Old");
+}
+
 /// A paste chord into type being edited, before the formats are written: the formats are written
 /// first, and the paste pastes their text whether the host read another app's text for it or found
 /// no text (a picture), also when that paste comes a frame after they were written; with no text in
@@ -829,6 +969,86 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
     run(&mut app, "edit.paste", json!({}));
     let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("not type") };
     assert_eq!(t.plain_text(), "https://example.com/images/cat.png");
+}
+
+/// A paste whose bitmap is read off the UI thread takes the pixels the clipboard gives as they are:
+/// it encodes them once for the document and decodes nothing, before or after the paste.
+#[test]
+fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
+    let (mut app, board) = app();
+    let img = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([(x * 80) as u8, (y * 120) as u8, 200, 255 - x as u8]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (PNG, png)]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let before = vectorcraft_doc::decode::decodes();
+    let (mime, read) = crate::sysclip::read_bitmap(make().expect("a picture"));
+    app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
+    // The paste the read was for, of the internal clipboard the read loaded.
+    app.session.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(vectorcraft_doc::decode::decodes() - before, 0, "the pixels were decoded again");
+    let NodeKind::Image(im) = &pasted(&app)[0].kind else { panic!("not an image: {:?}", pasted(&app)[0].kind) };
+    assert_eq!((im.width, im.height), (3, 2));
+    let blob = &app.session.active().unwrap().doc.images[&im.key];
+    assert_eq!(image::load_from_memory(&blob.bytes).unwrap().to_rgba8(), img, "the document keeps the copied pixels");
+    // The first draw paints the image from the pixels the read kept.
+    let center = im.xf * Point::new(1.5, 1.0);
+    let decodes = vectorcraft_render::image_decodes();
+    let doc = &app.session.active().unwrap().doc;
+    let opts = vectorcraft_render::RenderOptions::default();
+    let r = vectorcraft_render::Renderer::new().render(doc, 800, 800, vectorcraft_geom::Affine::IDENTITY, &opts);
+    assert_eq!(vectorcraft_render::image_decodes(), decodes, "the first draw decoded the pasted image");
+    assert!(r.pixel(center.x as u32, center.y as u32)[3] > 0, "the pasted image is drawn at {center:?}");
+}
+
+/// A raw bitmap read off the UI thread whose pixels don't fill its size is not taken: the text
+/// beside it is pasted instead.
+#[test]
+fn a_cut_short_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
+    let (mut app, board) = app();
+    assert!(RGBA8.starts_with("image/"), "the fake clipboard finds a raw bitmap as any bitmap");
+    // 3 by 2 pixels need 24 bytes after the header; 20 are there.
+    let mut raw = [3u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+    raw.extend_from_slice(&[255; 20]);
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw.clone())]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let f = make().expect("the text");
+    assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]));
+    // With no text beside it, the bitmap is read and its error reported, not dropped.
+    copy_elsewhere(&board, vec![(RGBA8, raw)]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let (_, read) = crate::sysclip::read_bitmap(make().expect("the bitmap"));
+    assert_eq!(read.err().as_deref(), Some("the copied bitmap is cut short"));
+}
+
+/// A raw bitmap read off the UI thread with no width or no height is not taken: the text beside
+/// it is pasted instead.
+#[test]
+fn an_empty_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
+    let (mut app, board) = app();
+    for (w, h) in [(0u32, 2u32), (3, 0)] {
+        let raw = [w.to_le_bytes(), h.to_le_bytes()].concat();
+        copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw)]);
+        let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+        let f = make().expect("the text");
+        assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]), "{w} by {h}");
+    }
+}
+
+/// A raw bitmap read off the UI thread with bytes past its pixels pastes its pixels.
+#[test]
+fn a_padded_bitmap_read_off_the_ui_thread_pastes_its_pixels() {
+    let (mut app, board) = app();
+    // 3 by 2 pixels need 24 bytes after the header; 28 are there.
+    let mut raw = [3u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+    raw.extend_from_slice(&[255; 28]);
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw)]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let (mime, read) = crate::sysclip::read_bitmap(make().expect("the bitmap"));
+    app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
+    app.session.execute("edit.paste", &json!({})).unwrap();
+    let NodeKind::Image(im) = &pasted(&app)[0].kind else { panic!("not an image: {:?}", pasted(&app)[0].kind) };
+    assert_eq!((im.width, im.height), (3, 2));
 }
 
 #[test]
