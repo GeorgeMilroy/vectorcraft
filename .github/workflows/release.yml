@@ -44,13 +44,10 @@ jobs:
       app-title: VectorCraft
       macos-runner: macos-15
       macos-split-build: true
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       web-craft-fonts: true
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
-      # 0.25.2 skips FreeBSD aarch64 at the maintainer's request: FreeBSD's amd64 and aarch64 lang/rust
-      # packages are out of step. FreeBSD x86_64 is still built.
-      freebsd-architectures: '["x86_64"]'
     secrets:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}

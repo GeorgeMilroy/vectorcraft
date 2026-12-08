@@ -1,8 +1,8 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
-//! PDF, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
-//! or a copied file that is one of them) into the internal clipboard with the `clipboard.import*`
-//! commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
+//! PDF, an EMF where the system clipboard carries one, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
+//! or a copied file that is one of them or a DXF, DWG or HP-GL file) into the internal clipboard
+//! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
 //! inside a paste event (the web) Copy publishes SVG text and Paste takes SVG text, and the pictures
 //! and files the host reads from a paste itself ([`VectorcraftApp::paste_from_host`]).
 
@@ -15,7 +15,8 @@ use std::sync::mpsc::channel;
 use craft::platform::clipboard::{Clipboard, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, BITMAP, EMF, EPS, Flavour, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
+    AI, BITMAP, DWG, DXF, EMF, EPS, Flavour, HPGL, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image,
+    read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -45,7 +46,7 @@ pub(crate) fn engine_flavour(f: Flavor) -> Option<Flavour> {
     if f.mime == RGBA8 {
         return rgba8_png(&f.data);
     }
-    let own = [TEXT, SVG, PDF, EPS, EMF, AI, PNG].into_iter().find(|m| *m == f.mime);
+    let own = [TEXT, SVG, PDF, EPS, EMF, AI, DXF, DWG, HPGL, PNG].into_iter().find(|m| *m == f.mime);
     let mime = own.or(match f.mime {
         Cow::Borrowed(m) if m.starts_with("image/") => Some(m),
         _ => None,
@@ -143,6 +144,9 @@ pub(crate) struct Publishing {
     /// The status bar's message the latest Copy or Cut with notes left, with
     /// [`crate::state::UiState::status_sets`] then.
     notes_status: Option<(String, u64)>,
+    /// A message that no Copy or Cut's notes replace while the status bar shows it (a recording's
+    /// limit, which is named once), with [`crate::state::UiState::status_sets`] then.
+    kept: Option<(String, u64)>,
 }
 
 impl Publishing {
@@ -167,7 +171,19 @@ impl Publishing {
     /// Does `ui`'s status bar still show the message the latest Copy or Cut left, with nothing
     /// setting the status since?
     fn shows_status(&self, ui: &crate::state::UiState) -> bool {
-        ui.status == self.status.0 && ui.status_sets == self.status.1
+        let kept = self.kept.as_ref().is_some_and(|(s, sets)| ui.status == *s && ui.status_sets == *sets);
+        !kept && ui.status == self.status.0 && ui.status_sets == self.status.1
+    }
+
+    /// `ui`'s status bar message stays while it shows: no Copy or Cut's notes replace it.
+    pub(crate) fn keep_status(&mut self, ui: &crate::state::UiState) {
+        self.kept = Some((ui.status.clone(), ui.status_sets));
+    }
+
+    /// Does `ui`'s status bar show the notes of a Copy's or Cut's formats ([`show_copy_notes`]),
+    /// with nothing setting the status since?
+    pub(crate) fn shows_notes(&self, ui: &crate::state::UiState) -> bool {
+        self.notes_status.as_ref().is_some_and(|(status, sets)| *status == ui.status && *sets == ui.status_sets)
     }
 
     /// Is the latest Copy or Cut one whose formats could not be written to `cb`, with nothing
@@ -215,7 +231,7 @@ pub(crate) fn show_copy_notes(app: &mut VectorcraftApp, cut: bool, notes: Vec<St
 
 /// Does a flavour of type `mime` load with `clipboard.importImage` ([`import_command`])?
 pub(crate) fn imports_as_image(mime: &str) -> bool {
-    ![TEXT, SVG, PDF, AI, EPS, EMF].contains(&mime)
+    ![TEXT, SVG, PDF, AI, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
 }
 
 /// The command (and its params) that loads `f` into the internal clipboard, centred on `center`.
@@ -235,6 +251,9 @@ pub(crate) fn import_command(f: &Flavour, center: Option<[f64; 2]>) -> (&'static
         AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true, "center": center })),
         EPS => ("clipboard.importEps", json!({ "dataBase64": b64(), "center": center })),
         EMF => ("clipboard.importEmf", json!({ "dataBase64": b64(), "center": center })),
+        DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf", "center": center })),
+        DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg", "center": center })),
+        HPGL => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "hpgl", "center": center })),
         mime => ("clipboard.importImage", json!({ "dataBase64": b64(), "mime": mime, "center": center })),
     }
 }
@@ -310,7 +329,7 @@ impl VectorcraftApp {
         // An SVG that would name a linked image's file outside the read roots of the automation
         // that asked for the Copy is left out (decided now: the formats are made later).
         let svg = self.session.prefs.copy_as_svg && !self.session.clipboard_svg_refused();
-        let (clip, pdf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf);
+        let (clip, pdf, emf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.clipboard_publishing.pending = true;
@@ -322,7 +341,7 @@ impl VectorcraftApp {
         let work = move |_: Writer| {
             // These formats are not made when a later Copy or Cut, or a copy through egui, dropped them.
             if latest.load(Ordering::SeqCst) == n {
-                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf);
+                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf, emf);
                 // The receiver is gone only when the job was dropped unapplied.
                 let _ = tx.send((formats.into_iter().map(platform_flavor).collect::<Vec<_>>(), warnings));
             }
@@ -340,8 +359,8 @@ impl VectorcraftApp {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok((Written::Fenced, _)) => {}
-                // The PNG's and PDF's notes (an image that couldn't be decoded, type in the
-                // fallback font), unless another message has replaced the Copy or Cut's since.
+                // The PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
+                // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
                 Ok((Written::Written, warnings)) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
                         show_copy_notes(app, cut, warnings);

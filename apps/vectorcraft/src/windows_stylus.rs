@@ -130,8 +130,9 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
 }
 
 /// What a pen whose `POINTER_PEN_INFO` holds `pressure` (0..1024), `pen_mask` and `pen_flags`
-/// reports: the pressure as winit gives it to a touch, 0 while it hovers, a full press for a pen
-/// in contact that reports none; the eraser end while it is inverted or its eraser button is
+/// reports: the pressure it reports, 0 included, which a pen in contact can report as its tip touches
+/// down and lifts (#10231), 0 while it hovers, and a full press for a pen in contact that reports
+/// none; the eraser end while it is inverted or its eraser button is
 /// pressed; how it is held, `pose` ([`pen_pose`]); and `wheel`, the airbrush finger wheel the tablet
 /// driver's Wintab interface reported for the message, if any ([`crate::windows_wintab`]), kept
 /// within 0..1 and none when it is not a number.
@@ -318,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn pressure_capable_pens_keep_zero_pressure_at_the_ends_of_a_stroke() {
+    fn a_pen_that_reports_pressure_keeps_zero_at_the_ends_of_a_stroke() {
         assert_eq!(pen_sample(512, PEN_MASK_PRESSURE, 0, true, UPRIGHT, None).pressure, 0.5);
         assert_eq!(pen_sample(1024, PEN_MASK_PRESSURE, 0, true, UPRIGHT, None).pressure, 1.0);
         assert_eq!(pen_sample(0, PEN_MASK_PRESSURE, PEN_FLAG_INVERTED, false, UPRIGHT, None), eraser_sample(0.0), "hovering");
@@ -327,8 +328,9 @@ mod tests {
         assert_eq!(
             pen_sample(0, PEN_MASK_PRESSURE, 0, true, UPRIGHT, None).pressure,
             0.0,
-            "zero pressure at first or last contact must not paint a full-width tip"
+            "a tip that touches down or lifts with no pressure does not press fully"
         );
+        assert_eq!(pen_sample(0, PEN_MASK_PRESSURE, PEN_FLAG_ERASER, true, UPRIGHT, None), eraser_sample(0.0), "the eraser end too");
         assert_eq!(pen_sample(2000, PEN_MASK_PRESSURE, 0, false, UPRIGHT, None).pressure, 0.0);
     }
 
