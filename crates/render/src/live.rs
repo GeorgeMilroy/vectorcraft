@@ -48,7 +48,7 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// [`Renderer::live_found`] found without finding a placed file or an image whose own fills or
 /// strokes follow its pixels.
 pub(crate) struct LiveCache {
-    expanded: FrameCache<usize, (Arc<Node>, Expanded, Found)>,
+    pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found)>,
     meshes: FrameCache<(usize, usize), MeshEntry>,
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
@@ -505,7 +505,10 @@ impl Renderer {
         (key, inputs, reads)
     }
 
-    fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
+    /// The objects live object `a`, or group or layer `a` with a Pathfinder effect, draws: its
+    /// Pathfinder result, else its evaluation, kept with `cache` while `a` and what it reads from
+    /// outside it stay the same.
+    pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
         let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
         // An evaluation the cache does not keep is made without the key, so the copy that
@@ -621,6 +624,11 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                let type_outer = self.outline_type_ids.len();
+                // In Outline view, a copy whose converted type is marked as such is made, and
+                // evaluated, again each frame.
+                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
@@ -635,6 +643,7 @@ impl Renderer {
                     }
                 }
                 self.made_again = outer;
+                self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
         }
@@ -730,11 +739,9 @@ mod tests {
         // GUARDS: patches that narrow to slivers (here fanning out from nearly one point) draw as many sub-pixel quads;
         // with hard edges each was dropped below half coverage, leaving holes through the mesh.
         use vectorcraft_doc::live::MeshPoint;
-        let point = |x: f64, y: f64, handles: [(f64, f64); 4]| MeshPoint {
-            p: craft_geom::Point::new(x, y),
-            color: vectorcraft_color::Color::rgb(0.7, 0.8, 0.9),
-            opacity: 1.0,
-            handles: handles.map(|(x, y)| Vec2::new(x, y)),
+        let point = |x: f64, y: f64, handles: [(f64, f64); 4]| {
+            let color = vectorcraft_color::Color::rgb(0.7, 0.8, 0.9);
+            MeshPoint::new(craft_geom::Point::new(x, y), color, 1.0, handles.map(|(x, y)| Vec2::new(x, y)))
         };
         let rows = [
             ((100.0, 60.0), (84.0, 46.0)),
