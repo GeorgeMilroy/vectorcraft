@@ -4096,6 +4096,17 @@ fn included_bytes_that_arent_an_eps_file_leave_the_placed_file_unread() {
 }
 
 #[test]
+fn a_cancelled_included_eps_read_aborts_the_editing_read() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let data = placed_eps_file(&red_eps(80, 50, "\n"));
+    let token = CancelToken::new();
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || read(&data));
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+}
+
+#[test]
 fn hidden_placed_file_ended_by_comment_stays_hidden() {
     let mut data = hide_placed(&placed(true, "[5 0 0 -5 0 200]", "/pics/photo.png", None, ""));
     let end = data.windows(4).position(|w| w == b"%_~\r").unwrap();
@@ -6913,6 +6924,49 @@ fn ascii85_comment_lines(bytes: &[u8]) -> String {
     lines
 }
 
+#[test]
+fn an_embedded_pdf_reports_no_pages_and_an_already_canceled_editing_read_stops() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    use crate::import::native::layers::PDF_PART_RECOVERIES;
+
+    let page = PdfPage::new(10.0, 10.0, "0 0 1 rg 1 2 4 3 re f");
+    let pdf = pdf(&[page.clone(), page], None);
+    let foreign = format!(
+        "/ForeignObject :\n1 /Version ,\n2 0 0 2 100 50  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{};\n",
+        ascii85_comment_lines(&pdf)
+    );
+    let data = stream(&layer(&foreign));
+    let token = CancelToken::new();
+    let reports = Rc::new(Cell::new(0));
+    let sink: ProgressSink = {
+        let reports = reports.clone();
+        Rc::new(move |_, _, what| {
+            if what == vectorcraft_pdf::PAGE_STEP {
+                reports.set(reports.get() + 1);
+            }
+        })
+    };
+    let structure = cancel::scope(&token, Some(sink), || read(data.as_bytes())).unwrap();
+    assert!(art(&structure.doc).iter().any(|n| n.name.as_deref() == Some(read::NON_NATIVE_ART)));
+    assert_eq!(reports.get(), 0);
+
+    token.cancel();
+    let cancelled = cancel::scope(&token, None, || read(data.as_bytes()));
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+
+    let layers = crate::AiLayers::decoded(Ok(data.into_bytes()));
+    let recoveries = PDF_PART_RECOVERIES.with(Cell::get);
+    let cancelled = cancel::scope(&token, None, || {
+        crate::layered_ai_from(layers, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default())
+    });
+    assert_eq!(PDF_PART_RECOVERIES.with(Cell::get), recoveries);
+    assert!(matches!(cancelled, Err(e) if e == cancel::Cancelled.to_string()));
+}
+
 /// The PDF of non-native art is drawn by the PDF importer, its art fitted to the object's box:
 /// `/Bounds` in a space measured from `/Origin` with y down, then `/RTransform`. Two squares at
 /// 1..5 × 2..8 of a 10-point page, blue below red: bounds (1, 2)–(5, 8) → from the origin
@@ -8319,7 +8373,7 @@ fn a_style_library_whose_list_yields_no_style_is_reported() {
         assert!(library.styles.is_empty(), "{case}: {:?}", library.styles);
         assert_eq!(library.warning, None, "{case}");
         let data = crate::AiLayers::decoded(Ok(stream(&format!("{art}{body}")).into_bytes()));
-        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default());
+        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default()).unwrap();
         assert!(!warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {warnings:?}");
     }
 }
@@ -9552,6 +9606,35 @@ fn warp_envelopes_read_every_style() {
         assert_eq!(a.len(), 1, "{id}: {a:#?}");
         assert_eq!(live_envelope(&a[0]).1, &want, "{id}");
     }
+}
+
+/// An envelope another app wrote whose contents hold a 1-bit image mask (8 × 2 pixels, 15 by 30
+/// points each, so magnified when compared) and whose drawn art holds the same pixels as an RGB
+/// image with an alpha channel, as a plain image comes in, opens live. The envelope check draws
+/// both with black-and-white colorized images smoothed, as other images are: drawn hard, the live
+/// mask would differ from the drawn image along every pixel edge.
+#[test]
+fn an_envelope_of_an_image_mask_drawn_as_a_plain_image_opens_live() {
+    // Black ('1') pixels take the fill; the mask's 0 bits are those pixels. Both bytes of samples
+    // are ASCII letters, so the mask's binary samples can be written on the contents' `%_` lines.
+    let rows = ["10010110", "10101001"];
+    // Pixels 15 by 30 points: the image fills the grid, 40 20 160 80.
+    let matrix = "[ 15 0 0 30 40 80 ]";
+    let samples: String = rows.iter().map(|r| char::from(!u8::from_str_radix(r, 2).unwrap())).collect();
+    assert!(samples.chars().all(|c| c.is_ascii_alphabetic()), "{samples:?}");
+    let mask = format!("{RED}0 O\n{matrix} 0 0 8 2 8 2 1 1 0 0 1 1\n%%BeginData: 2\r%_XI\r{samples}%_%%EndData\nXH\nF\n");
+    let pixels = || rows.iter().flat_map(|r| r.chars());
+    let rgb: String = pixels().map(|c| if c == '1' { "FF0000" } else { "FFFFFF" }).collect();
+    let alpha: String = pixels().map(|c| if c == '1' { "FF" } else { "00" }).collect();
+    let drawn = format!("%AI5_File:\n%AI5_BeginRaster\n{matrix} 0 0 8 2 8 2 8 3 1 0 0 0 XI\n%{rgb}{alpha}\n%AI5_EndRaster\nF\n");
+    let r = read_ok(&layer(&envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &mask, 2, &drawn)));
+    assert!(!r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let (content, ..) = live_envelope(&a[0]);
+    let mut colorized = 0;
+    content.iter().for_each(|c| c.walk(&mut |n| colorized += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())));
+    assert_eq!(colorized, 1, "the contents keep the image mask: {content:#?}");
 }
 
 /// An envelope made with a mesh opens as a live mesh envelope: its rows and columns, its points
@@ -14113,4 +14196,69 @@ fn a_version_7_pattern_name_is_read_in_the_encoding_picked() {
     assert!(s.doc.pattern("빨강").is_some(), "{:?}", s.doc.patterns.iter().map(|p| &p.name).collect::<Vec<_>>());
     assert!(matches!(fill(&art(&s.doc)[0]), Paint::Pattern { pattern, .. } if pattern == "빨강"), "{:?}", s.warnings);
     assert_eq!(name_notes(&s).len(), 1, "{:?}", s.warnings);
+}
+
+/// The dictionary after an object that gives it the id `id` (`artId`), as Illustrator writes it.
+fn art_id(id: u32) -> String {
+    format!("%_/ArtDictionary :\n%_{id} /Real (artId) ,\n%_;\n%_\n")
+}
+
+/// The Asset Export collection of the `/Document` dictionary: each asset's key, name and the ids
+/// of the art it holds (`DocumentDict/ExportableAssetsKey`), in the order given.
+fn asset_record(assets: &[(&str, &str, &[u32])]) -> String {
+    let mut s = String::from("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Dictionary :\n");
+    for (key, name, arts) in assets {
+        let arts: String = arts.iter().map(|a| format!("%_1 /Bool ({a}) ,\n")).collect();
+        s += &format!(
+            "%_/Dictionary :\n%_({name}) /UnicodeString (AssetDict/AssetNameKey) ,\n%_/Dictionary :\n{arts}%_; (AssetDict/ArtsKey) ,\n%_; ({key}) ,\n"
+        );
+    }
+    s + "%_; (DocumentDict/ExportableAssetsKey) ,\n%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n"
+}
+
+/// A layer with the id 1 holding a square, a triangle and a circle-like square with the ids 2, 3
+/// and 4, from x 10, 60 and 110.
+fn asset_art() -> String {
+    let mut art = String::new();
+    for (i, id) in [2, 3, 4].into_iter().enumerate() {
+        let x = 10.0 + 50.0 * i as f64;
+        art += &format!("{RED}{}f\n{}", rect_path(x, 10.0, x + 30.0, 40.0), art_id(id));
+    }
+    format!("%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{}0 A\n0 Xw\n{art}\nLB\n%AI5_EndLayer--\n", art_id(1))
+}
+
+/// The assets of `doc` by name, with the left edge of each one's objects.
+fn asset_lefts(doc: &Document) -> Vec<(String, Vec<f64>)> {
+    let left = |id| doc.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.x0).unwrap();
+    doc.assets.iter().map(|a| (a.name.clone(), a.nodes.iter().map(|id| left(*id)).collect())).collect()
+}
+
+/// The Asset Export collection opens with the file (#9231): each asset under its name, holding
+/// the objects whose ids it lists, in the order of the assets' keys. The layer's id, which
+/// Illustrator lists with each asset's art, isn't an object to export.
+#[test]
+fn the_asset_export_collection_opens_with_its_assets_and_their_art() {
+    let record = asset_record(&[("3", "Asset 3", &[4, 1]), ("1", "Asset 1", &[1, 2]), ("2", "Logo", &[3, 1])]);
+    let doc = read_ok(&format!("{record}{}", asset_art())).doc;
+    let want = [("Asset 1".to_string(), vec![10.0]), ("Logo".to_string(), vec![60.0]), ("Asset 3".to_string(), vec![110.0])];
+    assert_eq!(asset_lefts(&doc), want);
+    let ids: std::collections::HashSet<u64> = doc.assets.iter().map(|a| a.id).collect();
+    assert_eq!(ids.len(), 3, "each asset has its own id");
+    assert!(doc.assets.iter().all(|a| doc.node(vectorcraft_doc::NodeId(a.id)).is_none()), "asset ids aren't object ids");
+    // An asset holding two objects keeps both; one whose art is all gone, or that names only the
+    // layer, doesn't open.
+    let record = asset_record(&[("1", "Pair", &[2, 4]), ("2", "Gone", &[9]), ("3", "Layer", &[1])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{record}{}", asset_art())).doc), [("Pair".to_string(), vec![10.0, 110.0])]);
+    // Without the collection, there are no assets.
+    assert!(read_ok(&asset_art()).doc.assets.is_empty());
+}
+
+/// Only the first `/Document` dictionary's Asset Export collection is read: when it has no assets,
+/// a later dictionary's collection doesn't supply them.
+#[test]
+fn an_empty_first_asset_export_collection_is_the_one_read() {
+    let later = asset_record(&[("1", "Later", &[2])]);
+    assert_eq!(asset_lefts(&read_ok(&format!("{later}{later}{}", asset_art())).doc), [("Later".to_string(), vec![10.0])]);
+    let doc = read_ok(&format!("{}{later}{}", asset_record(&[]), asset_art())).doc;
+    assert!(doc.assets.is_empty(), "{:?}", asset_lefts(&doc));
 }

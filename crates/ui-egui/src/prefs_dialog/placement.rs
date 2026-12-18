@@ -43,21 +43,31 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
+                &[
+                    "disableAutoAddDelete",
+                    "interpolateControlPoints",
+                    "deleteKeepsPathsJoined",
+                    "doubleClickAddsAnchorPoints",
+                    "easeArcEnds",
+                    "paintbrushClickDrawsDot",
+                ],
             ),
             section(
                 "Objects and Transform",
                 &[
                     "usePreviewBounds",
+                    "alignOpticalCenters",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
+                    "trimInnerStrokeLobes",
                     "doubleClickToIsolate",
                     "openEyedropperOptions",
                     "openPathfinderOptions",
                 ],
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
+            section("Gradients", &["showContourGradient"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -66,6 +76,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreciseCursors",
                     "displayPrintSize",
                     "boundingBoxWhileMovingAndDrawing",
+                    "wholeInkPercents",
                     "showToolTips",
                     "showToolCards",
                     "showHomeScreen",
@@ -104,6 +115,8 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
+                    "selectNewlyDrawnObjects",
+                    "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
@@ -164,7 +177,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("", &["__smartGuides"]),
             section(
                 "Guides",
-                &["alignmentGuides", "transformToolsGuides", "spacingGuides", "distanceGuides", "constructionGuides", "constructionAngles"],
+                &[
+                    "alignmentGuides",
+                    "transformToolsGuides",
+                    "spacingGuides",
+                    "distanceGuides",
+                    "constructionGuides",
+                    "constructionAngles",
+                    "typePathAngleTicks",
+                    "rotationAngleTicks",
+                ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
             section(
@@ -178,7 +200,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
@@ -205,7 +227,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "File Handling",
         sections: &[
-            section("Saving", &["backgroundSave", "backgroundExport", "useCompression"]),
+            section("Saving", &["backgroundSave", "backgroundExport", "exportForScreensExtended", "useCompression", "hostSaveInPlace"]),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
