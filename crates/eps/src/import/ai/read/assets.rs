@@ -15,14 +15,14 @@ use super::{Document, NodeId, NodeKind, Obj, Reader};
 /// The `/Document` dictionary's entry with the assets.
 const ASSETS_KEY: &str = "DocumentDict/ExportableAssetsKey";
 /// Most assets read from one file.
-const MAX_ASSETS: usize = 10_000;
+pub(crate) const MAX_ASSETS: usize = 10_000;
 /// Most ids one asset lists.
-const MAX_ARTS: usize = 10_000;
+pub(crate) const MAX_ARTS: usize = 10_000;
 /// Most objects whose ids are kept.
-const MAX_TAGGED: usize = 1_000_000;
+pub(crate) const MAX_TAGGED: usize = 1_000_000;
 /// Most object ids the assets resolve to, all together: an id can name many objects, and many
 /// assets can list it.
-const MAX_MEMBERS: usize = 1_000_000;
+pub(crate) const MAX_MEMBERS: usize = 1_000_000;
 /// The note when a limit above cuts the collection short.
 pub(super) const CUT: &str = "the Asset Export collection has more assets, art or ids than VectorCraft reads: the assets past its limits are left out or hold less of their art";
 
@@ -46,6 +46,13 @@ pub(super) struct Assets {
     tagged: usize,
     /// Whether a collection was found: only the first `/Document` dictionary's is read, empty or not.
     present: bool,
+}
+
+impl Assets {
+    /// The objects that the ids name.
+    pub(super) fn members_mut(&mut self) -> impl Iterator<Item = &mut NodeId> {
+        self.ids.values_mut().flatten()
+    }
 }
 
 /// A whole, non-negative id.
@@ -98,15 +105,22 @@ impl Reader<'_> {
 }
 
 /// Give `doc` the assets of `found`, in the order of their keys (numbers first, smallest first),
-/// each holding the objects still in the document that its ids name.
-pub(super) fn apply(doc: &mut Document, found: &Assets) -> bool {
-    apply_within(doc, found, MAX_MEMBERS)
+/// each holding the objects still in the document that its ids name, or in `held`: the contents
+/// of envelopes of type that wait for their type, which go back into the document when the
+/// envelope opens live (objects of those left as drawn art are taken out of the assets once the
+/// document is built, [`Document::prune_assets`]).
+pub(super) fn apply(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>) -> bool {
+    apply_within(doc, found, held, MAX_MEMBERS)
 }
 
 /// [`apply`], resolving at most `limit` object ids in all. → whether that cut the assets short.
-fn apply_within(doc: &mut Document, found: &Assets, limit: usize) -> bool {
+fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limit: usize) -> bool {
     let mut records: Vec<&Record> = found.records.iter().collect();
     records.sort_by_key(|r| r.key.trim().parse::<u64>().map_or((1, 0), |n| (0, n)));
+    // Looked up together, in one walk of the document: the ids of objects that aren't on its layers (in an
+    // opacity mask, say) would take a walk each.
+    let listed = records.iter().flat_map(|r| &r.arts).filter_map(|a| found.ids.get(a)).flatten().copied();
+    let there = doc.index_paths(listed.take(limit));
     let (mut left, mut cut) = (limit, false);
     for r in records {
         let mut seen = HashSet::new();
@@ -117,7 +131,7 @@ fn apply_within(doc: &mut Document, found: &Assets, limit: usize) -> bool {
                 break;
             }
             left -= 1;
-            if doc.node(*id).is_some() && seen.insert(*id) {
+            if (there.contains_key(id) || held.contains(id)) && seen.insert(*id) {
                 nodes.push(*id);
             }
         }
@@ -161,10 +175,39 @@ mod tests {
             Assets { records: vec![record("1", "A"), record("2", "B")], ids: HashMap::from([(7, objects.clone())]), tagged: 3, present: true };
         let members = |doc: &Document| doc.assets.iter().map(|a| (a.name.clone(), a.nodes.clone())).collect::<Vec<_>>();
         let mut whole = doc.clone();
-        assert!(!apply_within(&mut whole, &found, 6));
+        assert!(!apply_within(&mut whole, &found, &HashSet::new(), 6));
         assert_eq!(members(&whole), [("A".to_string(), objects.clone()), ("B".to_string(), objects.clone())]);
         let mut cut = doc.clone();
-        assert!(apply_within(&mut cut, &found, 4));
+        assert!(apply_within(&mut cut, &found, &HashSet::new(), 4));
         assert_eq!(members(&cut), [("A".to_string(), objects.clone()), ("B".to_string(), vec![objects[0]])]);
+    }
+
+    /// The assets' objects are looked up in one walk of the document, however many of their ids name
+    /// objects that aren't on its layers. An object that waits for its envelope is still held.
+    #[test]
+    fn asset_ids_that_are_not_on_the_layers_take_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let there: Vec<NodeId> = (0..3)
+            .map(|i| {
+                let id = doc.alloc_id();
+                doc.insert(Some(layer), i, Node::group(id, vec![])).unwrap()
+            })
+            .collect();
+        let gone: Vec<NodeId> = (0..20).map(|_| doc.alloc_id()).collect();
+        let waiting = doc.alloc_id();
+        let record = |key: &str, arts: &[u64]| Record { key: key.into(), name: key.into(), arts: arts.to_vec() };
+        let found = Assets {
+            records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1])],
+            ids: HashMap::from([(1, there.clone()), (2, gone), (3, vec![waiting])]),
+            tagged: 24,
+            present: true,
+        };
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(!apply(&mut doc, &found, &HashSet::from([waiting])));
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        let members: Vec<(&str, &[NodeId])> = doc.assets.iter().map(|a| (a.name.as_str(), a.nodes.as_slice())).collect();
+        let (all, turned) = ([&there[..], &[waiting][..]].concat(), [&[waiting][..], &there[..]].concat());
+        assert_eq!(members, [("1", &all[..]), ("3", &turned[..])]);
     }
 }

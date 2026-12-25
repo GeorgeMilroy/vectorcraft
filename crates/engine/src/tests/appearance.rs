@@ -693,7 +693,7 @@ fn proxy_stroke_mode_without_a_stroke_on_the_selection() {
 fn brushed_strokes_profiled_reads_the_strokes_stroke_set_edits() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 250.0));
-    run(&mut s, "brush.apply", json!({"ids": [a.0, b.0], "name": "3 pt. Round"}));
+    run(&mut s, "brush.apply", json!({"ids": [a.0, b.0], "name": "Bristle Round"}));
     run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
     assert_eq!(s.brushed_strokes_profiled(), Some(false), "both draw with a brush, neither has a profile");
     run(&mut s, "stroke.set", json!({"ids": [b.0], "profile": "lens"}));
@@ -756,7 +756,7 @@ fn brushed_strokes_profiled_reads_a_compound_shapes_own_stroke() {
     s.edit("Brush", |d, _| {
         for id in [a, b] {
             if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
-                st.brush = Some("3 pt. Round".into());
+                st.brush = Some("Bristle Round".into());
             }
         }
         Ok(())
@@ -765,7 +765,7 @@ fn brushed_strokes_profiled_reads_a_compound_shapes_own_stroke() {
     run(&mut s, "select.set", json!({"ids": [c.0]}));
     assert_eq!(s.brushed_strokes_profiled(), None);
     s.edit("Brush", |d, _| {
-        d.node_mut(c).unwrap().appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        d.node_mut(c).unwrap().appearance.stroke_mut().unwrap().brush = Some("Bristle Round".into());
         Ok(())
     })
     .unwrap();
@@ -779,7 +779,7 @@ fn brushed_strokes_profiled_reads_a_compound_shapes_own_stroke() {
 fn brushed_strokes_profiled_reads_a_targeted_layers_active_stroke_row() {
     let mut s = session();
     let a = rect(&mut s, 100.0);
-    run(&mut s, "brush.apply", json!({"ids": [a.0], "name": "3 pt. Round"}));
+    run(&mut s, "brush.apply", json!({"ids": [a.0], "name": "Bristle Round"}));
     let layer = s.doc().unwrap().doc.layers[0].id;
     run(&mut s, "layer.target", json!({"id": layer.0}));
     run(&mut s, "appearance.addStroke", json!({}));
@@ -798,7 +798,7 @@ fn brushed_strokes_profiled_reads_a_targeted_layers_active_stroke_row() {
 fn brushed_strokes_profiled_leaves_out_symbol_instances() {
     let mut s = session();
     let a = rect(&mut s, 100.0);
-    run(&mut s, "brush.apply", json!({"ids": [a.0], "name": "3 pt. Round"}));
+    run(&mut s, "brush.apply", json!({"ids": [a.0], "name": "Bristle Round"}));
     let r = rect(&mut s, 300.0);
     run(&mut s, "select.set", json!({"ids": [r.0]}));
     let inst = NodeId(run(&mut s, "symbol.new", json!({"name": "Dot"}))["id"].as_u64().unwrap());
@@ -815,7 +815,7 @@ fn brushed_strokes_profiled_falls_back_to_the_top_stroke_where_the_active_row_ha
     let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 250.0));
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     run(&mut s, "appearance.addStroke", json!({}));
-    run(&mut s, "brush.apply", json!({"ids": [a.0, b.0], "name": "3 pt. Round"}));
+    run(&mut s, "brush.apply", json!({"ids": [a.0, b.0], "name": "Bristle Round"}));
     run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": 5}));
     let rows = &node(&s, a).appearance.items;
     let index = rows.iter().position(|it| matches!(it, AppearanceItem::Stroke(st) if st.brush.is_some())).expect("a's brushed stroke");
@@ -886,6 +886,54 @@ fn per_fill_offset_path_renders() {
     assert_eq!(node(&s, id).appearance.items[0].effects().len(), 1);
     let px = render(&s).pixel(90, 150);
     assert!(px[0] > 200 && px[3] > 200, "{px:?}");
+}
+
+/// A negative Offset Path keeps a ring whose counter is narrower than twice the offset (#12686).
+#[test]
+fn negative_offset_path_keeps_a_ring_with_a_narrow_counter() {
+    let mut s = session();
+    let ring = "M100 100L200 100L200 140L100 140ZM120 118L120 122L180 122L180 118Z";
+    let id = NodeId(run(&mut s, "path.create", json!({"d": ring}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": -5}, "item": null}));
+    let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+    // The walls above and below the counter were 18 high and are now 8 high.
+    for (y, alpha) in [(102, 0), (109, 255), (116, 0), (120, 0), (124, 0), (131, 255), (138, 0)] {
+        assert_eq!(pixels.pixel(150, y)[3], alpha, "row {y}");
+    }
+    // The walls beside it were 20 wide and are now 10 wide.
+    for (x, alpha) in [(102, 0), (110, 255), (118, 0), (182, 0), (190, 255), (198, 0)] {
+        assert_eq!(pixels.pixel(x, 120)[3], alpha, "column {x}");
+    }
+}
+
+/// A small negative Offset Path thins a letter that has a counter and does not remove it (#12686).
+#[test]
+fn small_negative_offset_path_keeps_letters_with_counters() {
+    let inked = |offset: Option<f64>| {
+        let mut s = session();
+        let text = json!({"x": 100, "y": 200, "text": "g", "size": 72, "font": "Source Sans 3"});
+        let id = NodeId(run(&mut s, "text.create", text)["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        if let Some(offset) = offset {
+            run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": offset}, "item": null}));
+        }
+        let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+        (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| pixels.pixel(x, y)[3] > 0).collect::<Vec<(u32, u32)>>()
+    };
+    let plain = inked(None);
+    let mut last = plain.clone();
+    for inset in [0.5, 1.0, 1.5_f64] {
+        let left = inked(Some(-inset));
+        assert!(left.len() < last.len() && left.iter().all(|p| last.contains(p)), "an inset of {inset} thins the letter");
+        // No part of the letter is gone: each of its pixels is near one that is left.
+        let reach = inset.ceil() as u32 + 2;
+        let lost = plain.iter().find(|p| !left.iter().any(|q| p.0.abs_diff(q.0) <= reach && p.1.abs_diff(q.1) <= reach));
+        assert_eq!(lost, None, "an inset of {inset} removes the letter there");
+        last = left;
+    }
 }
 
 #[test]

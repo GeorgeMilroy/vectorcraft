@@ -9,9 +9,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, PathData, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling};
+use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling, Selection};
+use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
 use super::buildcmds::LivePaintMove;
 use super::{
@@ -93,8 +94,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Collect in New Layer",
             ["Window", "Layers"],
             None,
-            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too) → {id}",
-            has_doc,
+            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too). Rows that leave a Live Paint group's paths or an Intertwine group change that group as layer.move does. Refused for a clipping path, for the sources group of a Live Paint group or a Shaper Group, and while an opacity mask is edited → {id}",
+            super::maskedit::outside_mask_editing,
             collect
         ),
         cmd!(
@@ -120,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Rows",
             [],
             None,
-            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own (with no member, it is removed). A row never goes into itself; a locked layer or group takes nothing. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids} (a row that joined a Live Paint group is listed as the group)",
+            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own (with no member, it is removed). A row never goes into itself; a locked layer or group takes nothing; the sources group of a Live Paint group or a Shaper Group stays in the group. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids} (a row that joined a Live Paint group is listed as the group)",
             has_doc,
             move_rows
         ),
@@ -165,7 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Artboard Options…",
             ["Window", "Artboards"],
             None,
-            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, corners?: bool, patterns?: bool (the three as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes",
+            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, symbolArtStrokes?: bool, corners?: bool, patterns?: bool (the four as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes",
             has_doc,
             artboard_set
         ),
@@ -531,10 +532,7 @@ fn target_range(s: &mut Session, p: &Value, mut ids: Vec<NodeId>) -> Result<Valu
     Ok(json!({ "range": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "selected": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 
-/// The Layers panel's clipping mask button: the top object of a layer (or group) clips the rest,
-/// or the clipping mask is released.
-fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
-    let st = s.doc()?;
+fn default_clip_target(st: &crate::DocState) -> Option<NodeId> {
     let container = |id: &NodeId| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
     let row = match st.highlighted_rows().as_slice() {
         [id] if container(id) => Some(*id),
@@ -544,12 +542,31 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         [id] if matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Group { .. })) => Some(*id),
         _ => None,
     };
+    row.or(group).or(st.current_layer())
+}
+
+fn top_clip_object(n: &Node) -> Option<&Node> {
+    n.children()?.iter().rev().find(|c| !c.is_ruler_guide()).map(Arc::as_ref)
+}
+
+/// Whether the Layers panel can make or release a clipping mask on its current target.
+pub fn can_toggle_layer_clip(st: &crate::DocState) -> bool {
+    default_clip_target(st).and_then(|id| st.doc.node(id)).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+            && (n.clips() || (n.extras().shaper.is_none() && top_clip_object(n).is_some_and(super::object::is_clipping_path_kind)))
+    })
+}
+
+/// The Layers panel's clipping mask button: the top object of a layer (or group) clips the rest,
+/// or the clipping mask is released.
+fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.doc()?;
     // An `id` given is used as given: one that isn't an object id fails (#785).
     let given = match crate::cmd::given(p, "id") {
         Some(v) => Some(checked_id(s, v, "layer.clippingMask.toggle")?),
         None => None,
     };
-    let id = given.or(row).or(group).or(st.current_layer()).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
+    let id = given.or_else(|| default_clip_target(st)).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
     // A Shaper group keeps its source art first; a clipping path there would replace it. The
     // check comes before the edit so that a refused call leaves any typing as it is.
     if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
@@ -565,11 +582,7 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(false);
         }
         // The topmost object: a layer's ruler guides above its art do not clip.
-        let top = n
-            .children()
-            .and_then(|c| c.iter().rev().find(|c| !c.is_ruler_guide()))
-            .map(|c| c.id)
-            .ok_or_else(|| EngineError::Other("the layer has no objects to clip by".into()))?;
+        let top = top_clip_object(n).map(|c| c.id).ok_or_else(|| EngineError::Other("the layer has no objects to clip by".into()))?;
         super::object::make_clipping_path(d, top)?;
         d.move_node(top, Some(id), 0)?;
         if let Some(n) = d.node_mut(id) {
@@ -787,27 +800,9 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids = row_roots(&s.doc()?.doc, &ids);
     let Some(top) = ids.last().copied() else { return Err(bad(C, "select rows or objects to collect")) };
+    let live_paint = collect_plan(&s.doc()?.doc, &ids, top)?;
     let lid = s.edit("Collect in New Layer", |d, sel| {
-        // Where the topmost of them is: beside it in its layer, or on top of the layer holding
-        // its group.
-        let beside = d.position(top).is_some_and(|(par, _, _)| par.is_none_or(|p| d.node(p).is_some_and(Node::is_layer)));
-        let holder = d.layer_containing(top);
-        let mut layer = make_layer(d, None);
-        let lid = layer.id;
-        if beside {
-            d.wrap(&ids, |rows| {
-                if let Some(ch) = layer.children_mut() {
-                    *ch = rows;
-                }
-                layer
-            })?;
-        } else {
-            let rows = d.remove_many(&ids)?;
-            if let Some(ch) = layer.children_mut() {
-                *ch = rows;
-            }
-            d.insert(holder, usize::MAX, layer)?;
-        }
+        let lid = collect_rows(d, sel, &ids, top, live_paint)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(lid)
@@ -816,6 +811,152 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
     st.active_layer = Some(lid);
     st.layer_rows = vec![lid];
     Ok(json!({ "id": lid.0 }))
+}
+
+/// Plan [`collect_rows`] for `ids` and `top`, before anything changes. Refuses the clipping path of a
+/// clip group or a clipping layer, without which the next object up would become the clipping path,
+/// and the sources group of a Shaper Group or a Live Paint group
+/// ([`super::shaper::keep_source_groups`], [`LivePaintMove::plan`]).
+fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMove> {
+    let clips = |id: &NodeId| {
+        let holder = d.parent_of(*id).and_then(|p| d.node(p)).filter(|p| p.clips());
+        holder.and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == *id)
+    };
+    if ids.iter().any(clips) {
+        return Err(bad("layer.collectInNew", "a clipping path stays at the bottom of its layer or clip group; release the clipping mask first"));
+    }
+    super::shaper::keep_source_groups(d, ids)?;
+    LivePaintMove::plan(d, ids, d.layer_containing(top), false)
+}
+
+/// Move the rows `ids` ([`row_roots`]), of which `top` is the topmost, into a new layer. It goes where
+/// `top` is: beside it in its layer, or on top of the layer holding its group. The Live Paint groups
+/// and Intertwine groups the rows leave are settled as `layer.move` settles them. Returns its id.
+fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: NodeId, live_paint: LivePaintMove) -> Result<NodeId> {
+    let from: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|id| (*id, d.parent_of(*id))).collect();
+    let left = super::intertwine::groups_of(d, ids);
+    let beside = d.position(top).is_some_and(|(par, _, _)| par.is_none_or(|p| d.node(p).is_some_and(Node::is_layer)));
+    let holder = d.layer_containing(top);
+    let mut layer = make_layer(d, None);
+    let lid = layer.id;
+    if beside {
+        d.wrap(ids, |rows| {
+            if let Some(ch) = layer.children_mut() {
+                *ch = rows;
+            }
+            layer
+        })?;
+    } else {
+        d.keep_template_sources(ids, |d| {
+            let rows = d.remove_many(ids)?;
+            if let Some(ch) = layer.children_mut() {
+                *ch = rows;
+            }
+            d.insert(holder, usize::MAX, layer)
+        })?;
+    }
+    super::intertwine::settle_members(d, &from, &left)?;
+    live_paint.finish(d, sel, ids)?;
+    Ok(lid)
+}
+
+/// Whether the Layers panel offers Collect in New Layer for the rows `ids`: `layer.collectInNew`
+/// takes them, and in isolation mode they and the new layer are inside the isolated art, the only
+/// art the panel lists.
+///
+/// The last answer is kept on this thread for its document version, isolation and rows, as the
+/// menus ask each frame.
+pub fn can_collect_in_new(st: &crate::DocState, ids: &[NodeId]) -> bool {
+    COLLECTS.with_borrow_mut(|kept| {
+        if let Some((doc, isolation, rows, collects)) = kept.as_ref()
+            && doc.as_ptr() == Arc::as_ptr(&st.doc)
+            && *isolation == st.isolation
+            && rows == ids
+        {
+            return *collects;
+        }
+        let collects = find_can_collect(st, ids);
+        *kept = Some((Arc::downgrade(&st.doc), st.isolation, ids.to_vec(), collects));
+        collects
+    })
+}
+
+/// [`can_collect_in_new`] for the selected objects, which `layer.collectInNew` takes when no row is
+/// highlighted.
+pub fn can_collect_selection(st: &crate::DocState) -> bool {
+    st.selection.symbol_part.is_none() && st.highlighted_rows().is_empty() && can_collect_in_new(st, &super::edit::selection_roots(st))
+}
+
+/// The document version, isolation and rows of the last [`can_collect_in_new`], and its answer. The
+/// document is held weakly, so its address is not reused while it is kept, and an edit in place
+/// moves it.
+type KeptCollects = Option<(std::sync::Weak<Document>, Option<NodeId>, Vec<NodeId>, bool)>;
+
+thread_local! {
+    static COLLECTS: std::cell::RefCell<KeptCollects> = const { std::cell::RefCell::new(None) };
+}
+
+fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
+    let d = &st.doc;
+    let roots = row_roots(d, ids);
+    let Some(&top) = roots.last() else { return false };
+    if d.mask_edit.is_some() {
+        return false;
+    }
+    if let Some(root) = st.isolation.filter(|i| d.node(*i).is_some()) {
+        // The layer the new layer goes in; none for a top-level layer's row.
+        let place = d.parent_of(top).and_then(|p| d.layer_containing(p));
+        let inside = place.and_then(|p| d.ancestry(p)).is_some_and(|a| a.contains(&root));
+        if !inside || !roots.iter().all(|id| in_isolation(d, Some(root), *id)) {
+            return false;
+        }
+    }
+    let Ok(live_paint) = collect_plan(d, &roots, top) else { return false };
+    // Layers and plain groups give up any other row. For a row inside another kind of object, such as
+    // a Repeater, the move is tried on a copy of the document. So it is for a row inside a Shaper
+    // Group or a Live Paint group that may have nothing left to be made again from
+    // ([`draws_without`]). A Shaper Group left with no original shape is removed there too, which
+    // can take a Template Repeater's last source.
+    let moved: HashSet<NodeId> = roots.iter().copied().collect();
+    let gives_up =
+        |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && draws_without(n, &moved));
+    let mut above: HashSet<NodeId> = roots.iter().filter_map(|id| d.ancestry(*id)).flatten().collect();
+    above.retain(|id| !moved.contains(id));
+    if above.iter().all(gives_up) {
+        return true;
+    }
+    let mut copy = Document::clone(d);
+    copy.clear_checked_templates();
+    collect_rows(&mut copy, &mut Selection::default(), &roots, top, live_paint).is_ok()
+        && super::shaper::refresh(d, &mut copy).is_ok()
+        && copy.recheck_template_sources().is_ok()
+}
+
+/// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and
+/// a Live Paint group are made again from their original paths, which works when a visible one at
+/// least a point wide or high stays. Without one it can fail: for either when shown ones with no size
+/// stay, and for a Shaper Group also when only hidden ones do, where a Live Paint group is left with
+/// no faces or edges. Others always stay drawable.
+fn draws_without(n: &Node, moved: &HashSet<NodeId>) -> bool {
+    fn sized(n: &Node, moved: &HashSet<NodeId>) -> bool {
+        if !n.visible || n.is_guide() || moved.contains(&n.id) {
+            return false;
+        }
+        match &n.kind {
+            // A lone anchor draws nothing, so each subpath with a segment is measured alone.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => node_outline(n).is_some_and(|(path, _)| {
+                let mut lines = path.subpaths.into_iter().filter(|sp| sp.segment_count() > 0);
+                lines.any(|sp| PathData::new(vec![sp]).bounds().is_some_and(|b| b.width().max(b.height()) >= 1.0))
+            }),
+            NodeKind::Group { children, clip: false } => children.iter().any(|c| sized(c, moved)),
+            _ => false,
+        }
+    }
+    let originals = if is_live_paint(n) { sources(n).map(AsRef::as_ref) } else { super::shaper::source_group(n) };
+    match originals {
+        Some(g) => g.children().into_iter().flatten().any(|c| sized(c, moved)),
+        None => n.extras().shaper.is_none(),
+    }
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
@@ -973,6 +1114,9 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     if parent.is_some_and(|p| locked_within(d, p)) {
         return Err(EngineError::Other("the layer or group is locked".into()));
     }
+    if !copy {
+        super::shaper::keep_source_groups(d, &ids)?;
+    }
     // Rows that go into a Live Paint group join its paths, as Live Paint › Merge adds them.
     let live_paint = LivePaintMove::plan(d, &ids, parent, copy)?;
     let label = if live_paint.joins() {
@@ -987,41 +1131,46 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let from: std::collections::HashMap<NodeId, Option<NodeId>> = ids.iter().map(|i| (*i, d.parent_of(*i))).collect();
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     let moved = s.edit(label, |d, sel| {
-        let nodes = if copy {
-            let mut nodes = vec![];
-            for id in &ids {
-                let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
-                // A copied layer's ruler guides are copied with it.
-                nodes.push(Arc::new(d.reid(&n)));
+        // A copy takes nothing from where it is.
+        let taken: &[NodeId] = if copy { &[] } else { &ids };
+        let out = d.keep_template_sources(taken, |d| -> Result<Vec<NodeId>> {
+            let nodes = if copy {
+                let mut nodes = vec![];
+                for id in &ids {
+                    let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
+                    // A copied layer's ruler guides are copied with it.
+                    nodes.push(Arc::new(d.reid(&n)));
+                }
+                nodes
+            } else {
+                d.remove_many(&ids)?
+            };
+            let count = d.children(parent).map_or(0, Vec::len);
+            let mut index = match anchor {
+                None => count,
+                Some(a) => {
+                    let (_, i, _) = d.position(a).ok_or(EngineError::NoNode(a))?;
+                    if place == Place::Above { i + 1 } else { i }
+                }
+            };
+            // The clipping path stays at the bottom of a clip group or a clipping layer.
+            if count > 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips) {
+                index = index.max(1);
             }
-            nodes
-        } else {
-            d.remove_many(&ids)?
-        };
-        let count = d.children(parent).map_or(0, Vec::len);
-        let mut index = match anchor {
-            None => count,
-            Some(a) => {
-                let (_, i, _) = d.position(a).ok_or(EngineError::NoNode(a))?;
-                if place == Place::Above { i + 1 } else { i }
+            let out: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+            let ch = d.children_mut(parent)?;
+            let index = index.min(ch.len());
+            ch.splice(index..index, nodes);
+            // A layer's ruler guides stay above its art, each in the order it now has.
+            ch.sort_by_key(|c| c.is_ruler_guide());
+            // Copied type whose layout caches `reid` dropped has them again.
+            if copy {
+                super::typecmd::refresh_bounds_of(d, &out);
             }
-        };
-        // The clipping path stays at the bottom of a clip group or a clipping layer.
-        if count > 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips) {
-            index = index.max(1);
-        }
-        let out: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
-        let ch = d.children_mut(parent)?;
-        let index = index.min(ch.len());
-        ch.splice(index..index, nodes);
-        // A layer's ruler guides stay above its art, each in the order it now has.
-        ch.sort_by_key(|c| c.is_ruler_guide());
-        // Copied type whose layout caches `reid` dropped has them again.
-        if copy {
-            super::typecmd::refresh_bounds_of(d, &out);
-        }
-        let placed: Vec<(NodeId, Option<NodeId>)> = out.iter().map(|o| (*o, from.get(o).copied().flatten())).collect();
-        super::intertwine::settle_members(d, &placed, &left)?;
+            let placed: Vec<(NodeId, Option<NodeId>)> = out.iter().map(|o| (*o, from.get(o).copied().flatten())).collect();
+            super::intertwine::settle_members(d, &placed, &left)?;
+            Ok(out)
+        })?;
         let out = live_paint.finish(d, sel, &out)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
@@ -1085,7 +1234,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if live_paint.joins() { "Merge Live Paint" } else { "Reorder" };
     let left = super::intertwine::groups_of(d, &[id]);
     s.edit(label, |d, sel| {
-        d.move_node(id, parent, index)?;
+        d.keep_template_sources(&[id], |d| d.move_node(id, parent, index))?;
         if let Some((c, appearance)) = paint
             && let Some(n) = d.node_mut(c)
         {
@@ -1406,7 +1555,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => vec![p],
     };
-    check_switches(p, &["moveArt", "scaleArt", "strokes", "corners", "patterns", "lockedAndHidden"], "artboard.setProps")?;
+    check_switches(p, &["moveArt", "scaleArt", "strokes", "symbolArtStrokes", "corners", "patterns", "lockedAndHidden"], "artboard.setProps")?;
     for q in &entries {
         check_switches(q, &["locked", "showCenterMark", "showCrossHairs", "showVideoSafeAreas"], "artboard.setProps")?;
         check_numbers(q, &["x", "y", "width", "height"], "artboard.setProps")?;
@@ -1578,9 +1727,10 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 
 /// Each artboard of `index` or `indices` (default: the first) fits the art on it that exports
 /// draw ([`vectorcraft_render::encode::art_bounds_on`]): hidden objects and layers, guides and
-/// template layers don't count. An artboard with no art on it, or a locked one, stays as it is,
-/// and the command fails when every one it names is locked or none has art. The fits are one undo
-/// step named Artboard Options.
+/// template layers don't count, nor do template sublayers in the Pathfinder effect of the layer that
+/// holds them or in the effects of a clipping one. An artboard with no art on it, or a locked one,
+/// stays as it is, and the command fails when every one it names is locked or none has art. The fits
+/// are one undo step named Artboard Options.
 fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let indices =
@@ -1592,13 +1742,15 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fits = vec![];
     // One renderer measures every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
+    let art = d.without_template_sublayers();
     for i in unlocked {
-        let was = d.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
-        if let Some(b) = renderer.art_bounds_on(d, was) {
+        let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+        if let Some(b) = renderer.art_bounds_on(&art, was) {
             // At least 1 pt a side, as `rect_from` makes Artboard Options' sizes.
             fits.push((i, was, Rect::new(b.x0, b.y0, b.x0 + b.width().max(1.0), b.y0 + b.height().max(1.0))));
         }
     }
+    drop(art);
     if fits.is_empty() {
         return Err(EngineError::Other("no artwork".into()));
     }

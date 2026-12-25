@@ -8,6 +8,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::library::ItemKind;
 
 use super::{CarriedArt, Dropped, Payload, apply_drop};
 use crate::panel_drag::{PanelDrag, SwatchRows};
@@ -74,6 +75,27 @@ fn a_foreign_graphic_style_drop_does_not_apply_a_style_with_the_same_name() {
         assert_eq!(fill(&app), before);
         assert_eq!(undo_len(&app), history, "neither kind of foreign drop makes an edit");
     }
+}
+
+/// A Libraries panel text item dropped on the canvas is placed centered there, in one undo step;
+/// another item dropped there makes no edit.
+#[test]
+fn a_library_text_item_dropped_on_the_canvas_is_placed_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    let text = app.run("text.create", json!({"x": 20, "y": 60, "text": "Sale"})).unwrap()["id"].as_u64().unwrap();
+    let library = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+    app.run("library.add", json!({"kind": "text", "ids": [text]})).unwrap();
+    let n = undo_len(&app);
+    let item = |kind| Payload::Panel(PanelDrag::LibraryItem { library: library.clone(), kind, item: "Sale".into() });
+    drop_at(&mut app, item(ItemKind::ParaStyle), Point::new(250.0, 200.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n);
+    drop_at(&mut app, item(ItemKind::Text), Point::new(250.0, 200.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n + 1);
+    let st = app.session.active().unwrap();
+    let placed = st.selection.objects[0];
+    assert_ne!(placed, NodeId(text));
+    let center = st.doc.node(placed).unwrap().visual_bounds().unwrap().center();
+    assert!((center.x - 250.0).abs() < 0.01 && (center.y - 200.0).abs() < 0.01, "{center:?}");
 }
 
 fn drop_dithered_rgb_gradient(app: &mut VectorcraftApp, fill: bool) -> NodeId {
@@ -627,6 +649,30 @@ fn mesh_drops_keep_only_the_destination_documents_links() {
             assert_eq!(mesh(&app), before, "foreign linked rows are refused");
         }
     }
+}
+
+/// Carried artwork dropped back in its own document moves by the offset on the canvas, also inside a
+/// key its blend turns: the bar drawn at (240, 220)–(260, 280) lands 20 pt below that.
+#[test]
+fn carried_art_inside_a_turned_blend_key_moves_by_the_offset_on_the_canvas() {
+    let (mut app, _) = app_with_canvas();
+    let mut add = |x, y, w, h| app.run("shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h})).unwrap()["id"].clone();
+    // The square keeps the center of the key in place.
+    let (first, square, bar) = (add(40, 40, 20, 20), add(150, 150, 200, 200), add(220, 240, 60, 20));
+    let key = app.run("object.group", json!({"ids": [square, bar]})).unwrap()["id"].clone();
+    let blend = app.run("object.blend.make", json!({"ids": [first, key], "steps": 1, "orientation": "path"})).unwrap()["id"].clone();
+    app.run("object.blend.spine.addAnchor", json!({"id": blend, "x": 150, "y": 150})).unwrap();
+    app.run("object.blend.spine.moveAnchor", json!({"id": blend, "anchor": 1, "x": 250, "y": 50})).unwrap();
+    let id = NodeId(bar.as_u64().unwrap());
+    let st = app.session.active().unwrap();
+    let grab = Point::new(250.0, 270.0);
+    let art = CarriedArt { document: st.uid, ids: vec![id], grab, revision: st.revision, before: st.doc.clone() };
+    let n = undo_len(&app);
+    drop_at(&mut app, Payload::Art(art), Point::new(250.0, 290.0), DropOperation::Move).unwrap();
+    let drawn = vectorcraft_doc::hit::drawn_object(&app.session.active().unwrap().doc, id).unwrap().geometric_bounds().unwrap();
+    let want = craft_geom::Rect::new(240.0, 240.0, 260.0, 300.0);
+    assert!((drawn.origin() - want.origin()).hypot() < 1e-6 && (drawn.size() - want.size()).to_vec2().hypot() < 1e-6, "{drawn:?}");
+    assert_eq!(undo_len(&app), n + 1);
 }
 
 /// Carried artwork dropped in another document is copied there and the source stays; a source edited since the carry

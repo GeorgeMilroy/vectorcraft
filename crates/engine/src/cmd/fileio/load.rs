@@ -1,9 +1,13 @@
 //! `document.open`: every readable format into a new document.
 
+use std::collections::{HashMap, HashSet};
+
 use craft_geom::Affine;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::text::MAX_FILE_FONTS;
+use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
+use vectorcraft_text::{FontDb, FontFace, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -14,6 +18,7 @@ use crate::{EngineError, Prefs};
 
 /// A file read into a document, with its format and non-fatal import notes.
 pub struct Loaded {
+    pub(crate) visual_mismatch: bool,
     pub doc: Document,
     pub format: &'static Format,
     pub warnings: Vec<String>,
@@ -33,7 +38,8 @@ pub struct Loaded {
     /// only, not `textAsDefault`.
     pub editor_copy: bool,
     /// What a PDF's text became: `textAs`, or `textAsDefault` where it applies
-    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given.
+    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given. It is the choice the
+    /// file was read with, which Revert reads it with again: a restored document keeps its type.
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
@@ -43,6 +49,9 @@ pub struct Loaded {
     pub svg_physical_size: bool,
     /// A native EPS was explicitly saved with an editing copy for other applications.
     pub(crate) native_editable_eps: bool,
+    /// The placeholders SVG import made for linked images it didn't read, whose warnings
+    /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
+    pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
 }
 
 impl Loaded {
@@ -90,7 +99,8 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
+    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
     pub note: Option<String>,
 }
 
@@ -109,6 +119,16 @@ pub fn file_name(name: &str) -> String {
 /// The readable format of a file: from its content (magic bytes) when that tells, else from the
 /// extension of `name`.
 pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
+    detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
+}
+
+/// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
+/// whose dictionary or record list is still arriving.
+pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {
+    detect_with(name, bytes, vectorcraft_freehand::may_be_drawing)
+}
+
+fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&'static Format> {
     let by_name = super::formats::recognized_format(&super::extension(name));
     if vectorcraft_affinity::is_affinity(bytes) {
         return format("affinity");
@@ -168,16 +188,22 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if super::heifread::is_heif(bytes) {
         return format("heif");
     }
+    if super::avifread::is_avif(bytes) {
+        return format("avif");
+    }
     if let Some(f) = craft_image_codecs::detect(bytes).and_then(image_format) {
         return Some(f);
     }
-    // A PICT is known by its version opcodes after the picture's frame, at byte 522 of a file or
-    // byte 10 of a bare picture, so a format whose signature starts the file is checked first.
-    if vectorcraft_metafile::is_pict(bytes) {
+    // PICT application data can contain any signature. A FreeHand Data record
+    // can itself hold a picture, so check the surrounding container first.
+    if vectorcraft_metafile::is_pict(bytes) && !drawing(bytes) {
         return format("pict");
     }
     if clipboard::looks_like_svg(&String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])) {
         return format("svg");
+    }
+    if vectorcraft_freehand::is_freehand(bytes) {
+        return format("freehand");
     }
     // HP-GL has no signature: a file that starts with plotter instructions, named as one or with an
     // extension no other format (text, the formats VectorCraft names as unsupported, and the files
@@ -200,7 +226,7 @@ fn image_format(f: craft_image_codecs::Format) -> Option<&'static Format> {
 
 /// The image's size and the bytes a pixel of it takes decoded, from its header
 /// ([`vectorcraft_doc::decode::decoded_layout`]), for bytes in a format craft-image-codecs tells.
-fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
+pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
     let format = craft_image_codecs::detect(bytes)?;
     let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, format)?;
     Some((format, w, h, per_pixel))
@@ -243,8 +269,8 @@ fn restore_or_import(
 /// Decode a native file and install its colour profiles, preserving profile and depth warnings.
 /// The caller must assemble any external resources and bind file fonts before layout.
 pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
-    let f = vectorcraft_format::load_file(bytes).map_err(err)?;
-    let mut warnings = super::native::install_profiles(f.profiles);
+    let mut f = vectorcraft_format::load_file(bytes).map_err(err)?;
+    let mut warnings = super::native::install_profiles(&mut f.doc, f.profiles);
     warnings.extend(f.depth_notes);
     Ok((f.doc, f.info, warnings))
 }
@@ -253,6 +279,35 @@ pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_
 /// a path's folder is where an SVG's relative image links are found).
 pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
     load_with(name, bytes, &LoadOptions::default())
+}
+
+/// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
+/// document read from the editing data too.
+struct PdfCmyk {
+    profile: Option<String>,
+    owners: vectorcraft_color::cms::ProfileOwners,
+    /// Why the profile couldn't be taken.
+    notes: Vec<String>,
+}
+
+impl PdfCmyk {
+    fn of(doc: &Document, warnings: &[String]) -> Self {
+        let notes = warnings.iter().filter(|w| vectorcraft_pdf::is_cmyk_profile_note(w)).cloned().collect();
+        Self { profile: doc.color_profiles.cmyk.clone(), owners: doc.profile_owners.clone(), notes }
+    }
+
+    /// Give `doc`, unless it has a CMYK profile of its own, the profile, and `warnings` the notes.
+    fn give(self, doc: &mut Document, warnings: &mut Vec<String>) {
+        if doc.color_profiles.cmyk.is_some() {
+            return;
+        }
+        (doc.color_profiles.cmyk, doc.profile_owners) = (self.profile, self.owners);
+        for note in self.notes {
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
+        }
+    }
 }
 
 /// A PDF-compatible `.ai`, or a PDF saved with the editing data, read through the editor's own copy
@@ -267,17 +322,19 @@ fn through_editing_data(
     doc: Document,
     warnings: Vec<String>,
     unit: f64,
-) -> Result<(Document, Vec<String>, bool)> {
-    let Some(layers) = layers else { return Ok((doc, warnings, false)) };
+) -> Result<(Document, Vec<String>, bool, bool)> {
+    let Some(layers) = layers else { return Ok((doc, warnings, false, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
-    let (doc, mut warnings, read) =
-        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
+    let cmyk = PdfCmyk::of(&doc, &warnings);
+    let (mut doc, mut warnings, read, visual_mismatch) =
+        vectorcraft_eps::layered_ai_with_mismatch(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
             .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
-        return Ok((doc, warnings, false));
+        return Ok((doc, warnings, false, visual_mismatch));
     }
+    cmyk.give(&mut doc, &mut warnings);
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on
     // outlines are dropped.
@@ -287,40 +344,46 @@ fn through_editing_data(
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
     // to the page.
     warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
-    Ok((doc, warnings, true))
+    Ok((doc, warnings, true, false))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
 /// editor's own copy of its art alone: `None` when the file has none (or the pages picked don't
 /// name every page, or layers or the editing data are off), an error when it can't be read.
-fn from_editing_data_alone(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<Result<(Document, Vec<String>)>> {
+fn from_editing_data_alone(
+    opened: &vectorcraft_pdf::Opened,
+    opts: &LoadOptions,
+    layers: Option<&vectorcraft_eps::AiLayers>,
+) -> Option<Result<(Document, Vec<String>)>> {
     if !every_page(opened.page_count(), opts) || !opts.layers || !opts.editing_data {
         return None;
     }
     // A placeholder page's fonts aren't the art's.
-    Some(editing_copy_alone(&decoded_copy(opened)?, opts, Default::default()))
+    let decoded;
+    let data = match layers {
+        Some(layers) => layers.data(),
+        None => {
+            decoded = vectorcraft_eps::AiLayers::read_data(opened)?;
+            &decoded
+        }
+    };
+    Some(editing_copy_alone(data, opts, Default::default(), None))
 }
 
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
 /// can't be decoded, with `widths`, the widths the file's PDF part gives the characters of its
-/// fonts, which tell installed copies of a font apart ([`vectorcraft_eps::AiLayers::with_page_widths`]).
-fn editing_copy_alone(
+/// fonts, which tell installed copies of a font apart, and any PDF fonts to use when fitting text.
+/// A canceled read is [`EngineError::Cancelled`], not editing data that can't be read.
+pub(super) fn editing_copy_alone(
     decoded: &std::result::Result<Vec<u8>, String>,
     opts: &LoadOptions,
     widths: vectorcraft_pdf::PageWidths,
+    fonts: Option<&vectorcraft_eps::PageFonts>,
 ) -> Result<(Document, Vec<String>)> {
-    decoded
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|data| vectorcraft_eps::ai_alone_decoded(data, opts.legacy_names, widths))
-        .map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
-}
-
-/// The editor's own copy of its art that `opened` carries, read from its streams one after the
-/// other and decoded as it is read ([`vectorcraft_eps::decode_ai_private`]): the decoded data or why
-/// it can't be decoded, `None` as for [`vectorcraft_pdf::Opened::illustrator_data`].
-fn decoded_copy(opened: &vectorcraft_pdf::Opened) -> Option<std::result::Result<Vec<u8>, String>> {
-    opened.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
+    let read =
+        decoded.as_ref().map_err(Clone::clone).and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts));
+    vectorcraft_doc::cancel::check()?;
+    read.map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
 
 /// Does a file opened with `opts` read the editor's own copy of its art: no pages picked, and
@@ -339,10 +402,20 @@ fn reads_layers_alone(opts: &LoadOptions) -> bool {
         && opts.text_as != vectorcraft_pdf::TextAs::Outlines
 }
 
-/// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
+/// The editor's own copy of its art that `opened` carries, decoded ([`vectorcraft_eps::AiLayers::read_data`]), when `opts`
 /// read it ([`reads_editing_copy`]).
 fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<std::result::Result<Vec<u8>, String>> {
-    reads_editing_copy(opts).then(|| decoded_copy(opened)).flatten()
+    reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
+}
+
+/// Refit the editing copy only when the PDF part supplied a subset its type can use.
+pub(super) fn refit_ai_layers(
+    doc: &Document,
+    page: &Document,
+    reread: impl FnOnce(&vectorcraft_eps::PageFonts) -> Option<(Document, Vec<String>)>,
+) -> Option<(Document, Vec<String>)> {
+    let fonts = vectorcraft_eps::PageFonts::of(page);
+    if fonts.can_bind_to(doc) { reread(&fonts) } else { None }
 }
 
 /// A `.ai`, or a PDF saved with the editing data, whose PDF part can't be read (`e`, the import's
@@ -383,8 +456,10 @@ fn is_page_note(w: &str) -> bool {
 /// them (`textAs: outlines`): the page that would have them has none to give. Threaded type first
 /// flows through its frames (the editing data gives a story in its first frame), and the outlined
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
-/// effects.
-pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+/// effects. The type of opacity masks and of the definitions of symbols, graph designs, patterns and
+/// brushes becomes outlines too. Type in a live clipping object that makes too many objects stays
+/// type, with a warning, and so does type of a definition that would look different as outlines.
+pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
     }
@@ -392,19 +467,9 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
     }
     let threaded = crate::cmd::threads::frames(&doc);
-    let mut texts = Vec::new();
-    doc.walk(|n| {
-        if matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)) {
-            texts.push(n.clone());
-        }
-    });
-    for t in texts {
-        let Some(o) = crate::cmd::flatten::outlined_text(&t) else { continue };
-        let o = Node { visible: t.visible, locked: t.locked, ..doc.reid(&o) };
-        if let Some(slot) = doc.node_mut(t.id) {
-            *slot = o;
-        }
-    }
+    let mut outliner = super::outlines::TypeOutliner::default();
+    outliner.document(&mut doc);
+    warnings.extend(outliner.warnings());
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)
 }
@@ -434,9 +499,13 @@ pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Optio
     opened.editing().filter(|e| e.intact && vectorcraft_format::pdf_compatibility_preference(&e.data) == Some(false))
 }
 
-/// A new import flows its story through its frames. A restored document keeps its saved text and
-/// recomputes the frame properties that depend on the rest of the thread.
-fn initialize_file_threads(doc: &mut Document, restored: bool) {
+/// Imports use the first carried subset that covers the thread's text in a missing family and
+/// style. Native files use a covering subset when every active binding for that family and style
+/// names its key. A native frame whose text changes uses substitutes for missing families and
+/// styles without a measuring subset. A frame whose text stays the same keeps its other active bindings.
+/// A restored editing copy keeps its saved text and recomputes the frame properties that depend on
+/// the rest of the thread.
+pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, imported: bool) {
     if doc.text_threads.is_empty() {
         return;
     }
@@ -449,8 +518,267 @@ fn initialize_file_threads(doc: &mut Document, restored: bool) {
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
-        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), doc);
+        reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, imported, |_, _, _| true);
     }
+}
+
+/// Reflow the threads of `doc` that changed since `before` ([`crate::cmd::threads::reflow`]),
+/// using the native binding rules in [`initialize_file_threads`]. A frame whose text changes draws
+/// in the measuring subsets and substitutes used to fit it. A frame that keeps its text keeps
+/// its active bindings, including partial subsets. Unchanged threads keep their frames.
+pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Document) {
+    // Reflow's rule for a changed thread, read before any frame is prepared.
+    reflow_in_file_fonts(before, doc, false, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
+}
+
+/// Reflow the threads of `doc` that `flows` picks ([`carry_file_fonts_through_threads`]), each story
+/// measured in the subsets chosen for it, and bind those to the frames they set type in. A frame
+/// draws in at most [`MAX_FILE_FONTS`] of them: when one needs more, the threads flow again with at
+/// most that many chosen for its thread, whose type in the rest is measured and drawn in the
+/// substitute.
+fn reflow_in_file_fonts(before: &Document, doc: &mut Document, imported: bool, flows: impl Fn(&Document, &[NodeId], bool) -> bool) {
+    let many = doc.text_threads.iter().any(|thread| {
+        let texts = thread.iter().filter_map(|id| crate::cmd::threads::text_of(doc, *id));
+        texts.flat_map(TextObject::file_fonts_in_use).map(|f| (&f.family, &f.style)).collect::<HashSet<_>>().len() > MAX_FILE_FONTS
+    });
+    let original = many.then(|| doc.clone());
+    let mut carried = carry_file_fonts_through_threads(doc, imported, &HashSet::new(), &flows);
+    crate::cmd::threads::reflow(before, doc);
+    if let Some(original) = original {
+        let full: HashSet<_> =
+            carried.iter().flat_map(|(frames, _)| frames).map(|f| f.id).filter(|id| measuring_fonts(doc, *id) > MAX_FILE_FONTS).collect();
+        if !full.is_empty() {
+            *doc = original;
+            carried = carry_file_fonts_through_threads(doc, imported, &full, &flows);
+            crate::cmd::threads::reflow(before, doc);
+        }
+    }
+    rebind_threaded_file_fonts(doc, carried);
+}
+
+/// How many families and styles frame `id` sets type of in a measuring subset.
+fn measuring_fonts(doc: &Document, id: NodeId) -> usize {
+    let Some(t) = crate::cmd::threads::text_of(doc, id) else { return 0 };
+    let measured = t.runs.iter().filter(|r| !r.text.is_empty() && r.style.file_font_id.is_some());
+    measured.map(|r| (&r.style.font_family, &r.style.font_style)).collect::<HashSet<_>>().len()
+}
+
+/// A font a file carries for type of a thread: the frames' reference to it, its face, whether the
+/// family and style are installed, and the face ID if this subset is chosen for measurement.
+struct ThreadFont {
+    reference: FileFont,
+    face: std::sync::Arc<FontFace>,
+    available: bool,
+    measure: Option<u32>,
+}
+
+impl ThreadFont {
+    /// Is type in character style `style` set in this font's family and style?
+    fn matches(&self, style: &CharStyle) -> bool {
+        self.reference.family == style.font_family && self.reference.style == style.font_style
+    }
+
+    /// Does the face cover the glyphs `t` needs in this font's family and style?
+    fn covers(&self, t: &TextObject) -> bool {
+        file_font_covers(&self.reference, &self.face, t)
+    }
+}
+
+/// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
+/// Layout can take missing whitespace from a fallback face.
+fn subset_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
+    cased_chars(text, st).filter(|ch| !ch.is_whitespace())
+}
+
+/// Does `t` set type in `font`'s family and style, and does `face` cover the glyphs it needs?
+fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
+    let set_in = |st: &CharStyle| st.font_family == font.family && st.font_style == font.style;
+    t.runs.iter().any(|r| !r.text.is_empty() && set_in(&r.style))
+        && shaped_texts(&t.runs).iter().filter(|(st, _)| set_in(st)).all(|(st, text)| subset_chars(text, st).all(|ch| face.covers(ch)))
+}
+
+/// A thread frame with its text and active saved font keys from before native reflow.
+struct ThreadFrame {
+    id: NodeId,
+    original_text: Option<String>,
+    active_keys: HashSet<String>,
+}
+
+/// A thread's frames and the fonts its type is drawn in that the file carries.
+type ThreadFonts = (Vec<ThreadFrame>, Vec<ThreadFont>);
+
+/// The fonts the frames of `thread` are drawn in that the file carries, each face once, in the
+/// frames' order.
+fn thread_file_fonts(doc: &Document, thread: &[NodeId]) -> Vec<ThreadFont> {
+    let db = FontDb::global();
+    let mut seen = HashSet::new();
+    let mut fonts = vec![];
+    for id in thread {
+        let Some(t) = crate::cmd::threads::text_of(doc, *id) else { continue };
+        for reference in t.file_fonts_in_use() {
+            let Some(face) = doc.images.get(&reference.key).and_then(|blob| db.keep_file_font(blob)) else { continue };
+            if seen.insert((reference.family.clone(), reference.style.clone(), face.id())) {
+                let available = db.overrides_file_font(&reference.family, &reference.style);
+                fonts.push(ThreadFont { reference: reference.clone(), face, available, measure: None });
+            }
+        }
+    }
+    fonts
+}
+
+/// Choose the first subset in frame order that covers all the thread's characters in each missing
+/// family and style. On native reopen all active saved bindings for that family and style must agree.
+/// At most `most` are chosen.
+fn choose_thread_measuring_fonts(doc: &Document, thread: &[NodeId], fonts: &mut [ThreadFont], imported: bool, most: usize) {
+    let mut chars = HashMap::<_, HashSet<_>>::new();
+    // A stored None means frames named different keys for this family and style.
+    let mut saved_keys = HashMap::new();
+    for id in thread {
+        let Some(t) = crate::cmd::threads::text_of(doc, *id) else { continue };
+        if !imported {
+            for font in t.file_fonts_in_use() {
+                let key = Some(font.key.as_str());
+                let agreed = saved_keys.entry((font.family.as_str(), font.style.as_str())).or_insert(key);
+                if *agreed != key {
+                    *agreed = None;
+                }
+            }
+        }
+        for r in &t.runs {
+            chars.entry((r.style.font_family.as_str(), r.style.font_style.as_str())).or_default();
+        }
+        for (st, text) in shaped_texts(&t.runs) {
+            chars.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(subset_chars(&text, st));
+        }
+    }
+    let mut chosen = HashSet::new();
+    for f in fonts.iter_mut().filter(|f| !f.available) {
+        if chosen.len() >= most {
+            break;
+        }
+        let name = (f.reference.family.as_str(), f.reference.style.as_str());
+        if !chosen.contains(&name)
+            && (imported || saved_keys.get(&name).copied().flatten() == Some(f.reference.key.as_str()))
+            && chars.get(&name).is_some_and(|chars| chars.iter().all(|&ch| f.face.covers(ch)))
+        {
+            chosen.insert(name);
+            f.measure = Some(f.face.id());
+        }
+    }
+}
+
+/// While the story flows, name each chosen subset on the runs it measures. Clear all frame
+/// bindings on import, and only the bindings for chosen families and styles on native reopen.
+/// Record the native frames' text and active font keys so reflow can preserve active bindings.
+/// Only threads for which `flows` returns `true` are prepared; it gets the thread's frames
+/// listed there first and whether reflow drops a frame listed again. At most
+/// [`MAX_FILE_FONTS`] subsets are chosen for a thread with a frame in `full`.
+fn carry_file_fonts_through_threads(
+    doc: &mut Document,
+    imported: bool,
+    full: &HashSet<NodeId>,
+    flows: impl Fn(&Document, &[NodeId], bool) -> bool,
+) -> Vec<ThreadFonts> {
+    let mut out = vec![];
+    // Use reflow's first occurrence rule and frame filter for both measurement and rebinding.
+    let mut seen = HashSet::new();
+    for mut thread in doc.text_threads.clone() {
+        let listed = thread.len();
+        thread.retain(|id| seen.insert(*id));
+        if !flows(doc, &thread, thread.len() != listed) {
+            continue;
+        }
+        thread.retain(|id| crate::cmd::threads::text_of(doc, *id).is_some());
+        let mut fonts = thread_file_fonts(doc, &thread);
+        if fonts.is_empty() {
+            continue;
+        }
+        let most = if thread.iter().any(|id| full.contains(id)) { MAX_FILE_FONTS } else { usize::MAX };
+        choose_thread_measuring_fonts(doc, &thread, &mut fonts, imported, most);
+        if !imported {
+            fonts.retain(|f| f.measure.is_some());
+            if fonts.is_empty() {
+                continue;
+            }
+        }
+        let frames: Vec<_> = thread
+            .into_iter()
+            .filter_map(|id| {
+                let t = crate::cmd::threads::text_of(doc, id)?;
+                let active_keys = if imported { HashSet::new() } else { t.file_fonts_in_use().iter().map(|font| font.key.clone()).collect() };
+                Some(ThreadFrame { id, original_text: (!imported).then(|| t.plain_text()), active_keys })
+            })
+            .collect();
+        for frame in &frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(frame.id).map(|n| &mut n.kind) else { continue };
+            if imported {
+                t.file_fonts = None;
+            } else if let Some(saved) = &mut t.file_fonts {
+                saved.fonts.retain(|font| !fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
+                if saved.fonts.is_empty() {
+                    t.file_fonts = None;
+                }
+            }
+            for r in &mut t.runs {
+                r.style.file_font_id = fonts.iter().find(|f| f.measure.is_some() && f.matches(&r.style)).and_then(|f| f.measure);
+            }
+        }
+        out.push((frames, fonts));
+    }
+    out
+}
+
+/// After flow, clear the runs' temporary face IDs and bind the chosen subsets for the text each
+/// frame now holds. Imports also bind fallbacks for installed faces. When a native frame receives
+/// a chosen subset, keep previously active references for other families and styles only if the
+/// frame's text is unchanged. Without a chosen subset, its remaining saved bindings keep their
+/// old hash.
+fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>) {
+    if carried.is_empty() {
+        return;
+    }
+    let db = FontDb::global();
+    let images = std::mem::take(&mut doc.images);
+    for (frames, fonts) in carried {
+        for ThreadFrame { id, original_text, active_keys } in frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { continue };
+            for r in &mut t.runs {
+                r.style.file_font_id = None;
+            }
+            let mut fonts = file_fonts_for_frame(t, &fonts);
+            if !fonts.is_empty() {
+                let text = t.plain_text();
+                if original_text.as_deref() == Some(text.as_str())
+                    && let Some(saved) = t.file_fonts.take()
+                {
+                    fonts.extend(saved.fonts.into_iter().filter(|font| active_keys.contains(&font.key)));
+                }
+                t.file_fonts = Some(Box::new(FileFonts::new(fonts, &text)));
+                db.bind_file_fonts(t, |key| images.get(key));
+            }
+            // Bounds, baselines and ink are all measured again in the faces now bound.
+            let (lay, ink) = vectorcraft_text::layout_and_ink(db, t);
+            t.cached_bounds = Some(lay.bounds);
+            t.cached_baselines = lay.baselines();
+            t.cached_ink = Some((lay.bounds, ink));
+        }
+    }
+    doc.images = images;
+}
+
+/// Bind a missing family and style's measuring subset only in frames that set type in it.
+/// For installed faces, keep the first subset covering the frame's type as a fallback.
+fn file_fonts_for_frame(t: &TextObject, fonts: &[ThreadFont]) -> Vec<FileFont> {
+    let mut fallbacks = HashSet::new();
+    fonts
+        .iter()
+        .filter(|f| f.measure.is_some() && t.runs.iter().any(|r| !r.text.is_empty() && f.matches(&r.style)))
+        .chain(fonts.iter().filter(|f| {
+            let name = (&f.reference.family, &f.reference.style);
+            f.available && !fallbacks.contains(&name) && f.covers(t) && fallbacks.insert(name)
+        }))
+        .map(|f| f.reference.clone())
+        .collect()
 }
 
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
@@ -474,7 +802,7 @@ pub(crate) fn page_or_editing_data(
             if let Some(editing) = opened.and_then(editing_only_attachment) {
                 let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
                 notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
-                initialize_file_threads(&mut doc, true);
+                initialize_file_threads(&mut doc, true, true);
                 let fonts = doc.composite_fonts.clone();
                 let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
                 for note in Session::refresh_text_bounds(&mut doc) {
@@ -502,12 +830,20 @@ pub(crate) fn page_or_editing_data(
     }
 }
 
+/// The composite fonts in use while a file is read: none, until the guard is dropped. A file names
+/// installed fonts and its own composite fonts (lent while its type is measured), not those of the
+/// front document, which can have an installed font's name.
+pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> {
+    FontDb::global().lend_document_composite_fonts(&[])
+}
+
 /// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
     let fonts_generation = crate::cmd::fonts::generation();
-    let format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
+    let _fonts = own_fonts_only();
+    let mut format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
@@ -520,11 +856,13 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut converted = false;
     let mut preview_only = false;
     let mut editing_data = false;
+    let mut visual_mismatch = false;
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
     let mut native_has_preview = false;
     let mut svg_physical_size = false;
+    let mut svg_placeholders = vec![];
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -564,7 +902,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
+            let (mut doc, warnings, restored) = restore_or_import(editing, || {
+                let read = open_svg(&text, folder.as_deref(), opts.svg_sizing)?;
+                svg_placeholders = read.placeholders;
+                Ok((read.document, read.warnings))
+            })?;
             // A point-sized root also establishes provenance for older embedded documents.
             // Responsive roots have no size, so retain the provenance the document carries.
             doc.svg_size_in_points |= size_in_points;
@@ -598,10 +940,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|e| (e.intact, Some(e.data)))
                 .or_else(|| fallback_to_pages.then_some((true, None)))
                 .map(|(intact, data)| (intact, move || data));
-            let imported = || match &opened {
-                Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
-                Err(e) => Err(err(e)),
+            let imported_placeholder = std::cell::Cell::new(None);
+            let imported = || {
+                let result = match &opened {
+                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
+                    Err(e) => Err(err(e)),
+                };
+                imported_placeholder.set(Some(result.as_ref().is_err_and(is_placeholder)));
+                result
             };
+            // The widths the PDF part gives the characters of its fonts, which tell installed
+            // copies of a font apart: read once, when the editing copy is.
+            let page_widths = std::cell::OnceCell::new();
+            let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
             let mut read = restore_or_import(editing, || {
                 // If native restoration failed, its companion editing copy describes the
                 // same saved artwork. Use the PDF page content for this fallback.
@@ -612,13 +963,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 } else {
                     (opts, recovery_opts)
                 };
-                // The widths the PDF part gives the characters of its fonts, which tell installed
-                // copies of a font apart: read once, when the editing copy is.
-                let page_widths = std::cell::OnceCell::new();
-                let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
-                // Type all from the text document and nothing that needs the PDF part: the layers
-                // alone, the PDF part not imported. Else what was read of the layers is kept for
-                // reading them with the PDF part.
+                // Read the layers alone when the editing copy supplies all the art. Import the
+                // PDF part if its resources name an embedded font the type needs. If the layers
+                // alone are incomplete, keep what was read for reading them with the PDF part.
                 let mut layers = None;
                 if let Some((o, private)) = opened.as_ref().ok().filter(|_| reads_layers_alone(opts)).and_then(|o| Some((o, editing_copy(o, opts)?)))
                 {
@@ -627,8 +974,32 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     let read = vectorcraft_eps::ai_layers_alone_decoded(private, &pages.sizes, pages.user_unit, opts.legacy_names, widths());
                     vectorcraft_doc::cancel::check()?;
                     match read {
-                        Ok((mut doc, warnings)) => {
+                        Ok((mut doc, mut warnings)) => {
+                            // When the PDF resources name a matching embedded font, import the
+                            // PDF part to gather the fonts its type actually uses.
+                            if opts.embedded_fonts
+                                && vectorcraft_eps::PageFonts::wanted_by(&doc, widths().embedded())
+                                && let Ok(r) = imported()
+                                && let Some(refitted) = refit_ai_layers(&doc, &r.document, |fonts| {
+                                    vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
+                                        editing_copy(o, opts)?,
+                                        &pages.sizes,
+                                        pages.user_unit,
+                                        opts.legacy_names,
+                                        widths(),
+                                        Some(fonts),
+                                    )
+                                    .ok()
+                                })
+                            {
+                                (doc, warnings) = refitted;
+                            }
                             doc.setup.bleed = pages.bleed;
+                            // The CMYK profile the PDF part's colours carry is the editing data's too.
+                            if doc.color_profiles.cmyk.is_none() {
+                                o.adopt_cmyk_profile(&mut doc, &mut warnings);
+                            }
+                            vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
                         }
@@ -648,12 +1019,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // A page is empty only when nothing on it was skipped (an image that can't be
                         // decoded draws nothing either): its notes are at most the page's own.
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
-                        let copy_alone = || match &private {
-                            Some(private) => Some(editing_copy_alone(private, opts, widths())),
-                            None if layers.is_some() => {
-                                opened.as_ref().ok().and_then(|o| editing_copy(o, opts)).map(|p| editing_copy_alone(&p, opts, widths()))
-                            }
-                            None => None,
+                        let copy_alone = || {
+                            let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
+                            let fonts = vectorcraft_eps::PageFonts::of(&r.document);
+                            Some(editing_copy_alone(private, opts, widths(), Some(&fonts)))
                         };
                         let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)
@@ -661,8 +1030,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read) = match alone {
-                            Some((doc, warnings)) => (doc, warnings, true),
+                        let (doc, warnings, read, mismatch) = match alone {
+                            Some((mut doc, mut warnings)) => {
+                                PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
+                                (doc, warnings, true, false)
+                            }
                             None => {
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
@@ -673,6 +1045,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
+                        visual_mismatch = mismatch;
                         editing_data = read;
                         Ok((doc, warnings))
                     }
@@ -683,20 +1056,59 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         opened
                             .as_ref()
                             .ok()
-                            .and_then(|o| from_editing_data_alone(o, opts))
+                            .and_then(|o| from_editing_data_alone(o, opts, layers.as_ref()))
                             .unwrap_or(Err(e))
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
                             .inspect(|_| editing_data = true)
                     }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
-                    Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
-                        editing_data = true;
-                        editor_copy = true;
-                        text_as = recovery_opts.text_as;
-                    }),
+                    Err(e) => {
+                        drop(layers);
+                        without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                            editing_data = true;
+                            editor_copy = true;
+                            text_as = recovery_opts.text_as;
+                        })
+                    }
                 }
             })?;
+            // An AI file may advertise editing data that was not restored. Apply the opt-in
+            // PDF default only after that restoration attempt, using the actual PDF glyphs.
+            let fallback_text = recovery_opts.text_as_for(format.id, false);
+            if format.id == "ai"
+                && editor_copy
+                && !editing_data
+                && !read.2
+                && fallback_text != text_as
+                && let Ok(o) = &opened
+            {
+                let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };
+                let imported = super::pdfimport::import(bytes, o, &fallback, true)?;
+                read.0 = imported.document;
+                read.1.retain(|warning| !vectorcraft_text::UnavailableFonts::is_note(warning));
+                for warning in imported.warnings {
+                    if !read.1.contains(&warning) {
+                        read.1.push(warning);
+                    }
+                }
+                text_as = fallback_text;
+            }
+            // The type read from the editing copy names its own fonts, which can differ from those the
+            // PDF part's import noted.
+            if editing_data {
+                read.0.limit_depth_noting(&mut read.1);
+                read.1.retain(|w| !vectorcraft_text::UnavailableFonts::is_note(w));
+                read.1.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&read.0).notes());
+                // A placeholder page's fonts aren't the art's. A page that states where its art is isn't
+                // one; for other pages, reuse the import's answer or import when there is a note to give.
+                let placeholder = || {
+                    !opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::states_art)
+                        && imported_placeholder.get().unwrap_or_else(|| imported().is_err_and(|e| is_placeholder(&e)))
+                };
+                read.1.extend(vectorcraft_eps::page_widths_note(&read.0, &widths()).filter(|_| !placeholder()));
+                vectorcraft_doc::cancel::check()?;
+            }
             // The File Info of a file read from its pages or its editing copy.
             if !read.2 {
                 file_info = opened.as_ref().ok().map(|o| o.file_info());
@@ -704,7 +1116,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // A restored document opens on the artboard that the editing copy beside it names as
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
-                && let Some(Ok(data)) = opened.as_ref().ok().and_then(decoded_copy)
+                && let Ok(o) = &opened
+                // Reading only the active artboard never warrants the large layer-import allowance.
+                && let Some(Ok(data)) = o.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
             {
                 read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
             }
@@ -752,7 +1166,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
             match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
                 Ok(Some((doc, warnings))) => (doc, warnings, false),
-                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                Ok(None) => {
+                    let (doc, note) = noted_raster_doc(&title, bytes)?;
+                    (doc, note.into_iter().collect(), false)
+                }
                 // The merged image shows the layers as the file stores them, not as the comp does.
                 Err(e) if comp.is_some() => {
                     return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
@@ -768,7 +1185,30 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let note = img.note.take();
             (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
-        _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),
+        "freehand" => {
+            // Only decoding can settle a collision with a plausible but unreadable
+            // FreeHand stream. Keep the original error if neither reader succeeds.
+            let (doc, warnings) = match super::freehand::import(bytes) {
+                Ok(drawing) => drawing,
+                Err(error) => {
+                    if bytes.len() <= super::freehand_input_limit()
+                        && vectorcraft_metafile::is_pict(bytes)
+                        && let Some(pict) = super::format("pict")
+                        && let Ok(picture) = super::metafile::import_pict(bytes)
+                    {
+                        format = pict;
+                        picture
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
+            (doc, warnings, false)
+        }
+        _ if format.raster => {
+            let (doc, note) = noted_raster_doc(&title, bytes)?;
+            (doc, note.into_iter().collect(), false)
+        }
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
     // A PSD or PSB file's slices become user slices over its canvas (`importSlices`, default on),
@@ -792,7 +1232,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
     doc.type_measured.set(fonts_generation);
-    initialize_file_threads(&mut doc, restored);
+    initialize_file_threads(&mut doc, restored, !matches!(format.id, "vectorcraft" | "template"));
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }
@@ -813,8 +1253,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
+    warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
     Ok(Loaded {
+        visual_mismatch,
         doc,
         format,
         warnings,
@@ -828,6 +1270,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         native_has_preview,
         svg_physical_size,
         native_editable_eps,
+        svg_placeholders,
     })
 }
 
@@ -836,31 +1279,33 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
     import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
-        .map(|(doc, warnings, _)| (doc, warnings))
+        .map(|read| (read.document, read.warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    let mut read = import_svg_finding(text, folder, &ids, sizing)?;
     match library {
-        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
-        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        Some(Ok(library)) => read.warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut read.document, library, &read.found)),
+        Some(Err(error)) => read.warnings.push(format!("the file's variable data wasn't read: {error}")),
         None => {}
     }
-    Ok((doc, warnings))
+    Ok(read)
 }
 
-/// [`import_svg`], also returning the object made of each element whose id `ids` lists.
+/// [`import_svg`], also returning the object made of each element whose id `ids` lists and the
+/// placeholders of the linked images SVG import didn't read.
 fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
     sizing: vectorcraft_svg::ImportSizing,
-) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
+) -> Result<vectorcraft_svg::Imported> {
+    let _fonts = own_fonts_only();
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
     let scope = crate::file_access::ScopeHandle::capture();
@@ -876,7 +1321,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
+    vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -898,6 +1343,7 @@ pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<S
 /// A file read for `document.open` but not opened yet ([`read_for_open`], [`open_read`]).
 pub struct ReadFile {
     loaded: Loaded,
+    editable_alternative: Option<EditingSnapshot>,
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
@@ -920,6 +1366,17 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+    /// Whether the type is left to do once the linked files are read: stays set when the search for
+    /// the document's fonts is canceled.
+    type_left: bool,
+    /// The loaded fonts and search notes, held until the document opens.
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
+}
+
+/// The captured input for a second read if the user chooses editable layers.
+struct EditingSnapshot {
+    name: String,
+    bytes: Vec<u8>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -928,6 +1385,48 @@ struct Rest {
     low_res_proxy_eps: bool,
     /// The color mode `colorMode` asks for, converted after the policies.
     color_mode: Option<vectorcraft_doc::ColorMode>,
+}
+
+/// Import reads linked previews and placeholders before resolving their files. Keep each notice of
+/// `warnings` only while some linked artwork of `doc` still shows that kind of preview, after the
+/// files have been read.
+pub(crate) fn clear_resolved_preview_notices(doc: &Document, warnings: &mut Vec<String>) {
+    use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
+    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+        return;
+    }
+    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(doc);
+    warnings.retain(|w| match w.as_str() {
+        LINKED_PLACEHOLDERS => shows_placeholder,
+        LINKED_PREVIEWS => shows_preview,
+        _ => true,
+    });
+}
+
+impl Loaded {
+    /// Drops the warnings of linked images whose files [`crate::cmd::links::resolve`] has read
+    /// since the import: the notices of [`clear_resolved_preview_notices`], and the warning of each
+    /// SVG placeholder no linked image shows any more.
+    pub(crate) fn clear_resolved_link_warnings(&mut self) {
+        clear_resolved_preview_notices(&self.doc, &mut self.warnings);
+        if self.svg_placeholders.is_empty() {
+            return;
+        }
+        let shown = crate::cmd::links::previewed_images(&self.doc);
+        // Two files of one name in different folders have the same warning: as many are dropped as
+        // files were read.
+        let mut read: HashMap<String, usize> = HashMap::new();
+        for p in self.svg_placeholders.extract_if(.., |p| !shown.contains(&p.key)) {
+            *read.entry(p.warning).or_default() += 1;
+        }
+        self.warnings.retain(|w| match read.get_mut(w) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
@@ -968,6 +1467,7 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
     let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,
@@ -981,6 +1481,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1009,14 +1510,24 @@ pub fn read_for_open_asking(
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
+            Some(plugin) => (super::importer::load(name, bytes, path.as_deref(), &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
             None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
         }
     };
+    let editable_alternative = if ask
+        && std::path::Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
+        && loaded.visual_mismatch
+        && p.get("editingData").is_none_or(Value::is_null)
+    {
+        Some(EditingSnapshot { name: name.to_owned(), bytes: bytes.to_vec() })
+    } else {
+        None
+    };
     let mut file = ReadFile {
         loaded,
+        editable_alternative,
         opts,
         path,
         links: Resolved::default(),
@@ -1026,8 +1537,10 @@ pub fn read_for_open_asking(
         answered: None,
         asked: None,
         links_left: None,
+        type_left: false,
+        document_fonts: None,
     };
-    if ask && file.choice.is_none() && file.ask().is_some() {
+    if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
     }
     file.finish_read()?;
@@ -1035,6 +1548,27 @@ pub fn read_for_open_asking(
 }
 
 impl ReadFile {
+    /// Whether this open can offer editable layers alongside its PDF fallback.
+    pub fn has_editable_alternative(&self) -> bool {
+        self.editable_alternative.is_some()
+    }
+
+    /// Select the source before asking about its color profile or finishing the read. A confirmed
+    /// editable import reads the captured bytes under the caller's open scope.
+    pub fn choose_editable_layers(&mut self, editable: bool) -> Result<()> {
+        if let Some(snapshot) = self.editable_alternative.take()
+            && editable
+        {
+            let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
+            let alternative = load_with(&snapshot.name, &snapshot.bytes, &opts)?;
+            if !alternative.editing_data {
+                return Err(err("couldn't open the file from its editable layers"));
+            }
+            self.loaded = alternative;
+        }
+        Ok(())
+    }
+
     /// The file's name, for a prompt.
     pub fn name(&self) -> String {
         self.path.as_deref().map(file_name).unwrap_or_else(|| self.loaded.doc.title.clone())
@@ -1045,6 +1579,9 @@ impl ReadFile {
     /// ([`read_for_open_asking`]); none once it is answered or read through.
     pub fn question(&self) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
         self.rest.as_ref()?;
+        if self.choice.is_some() {
+            return None;
+        }
         let st = vectorcraft_color::cms::working_settings();
         crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &st).filter(|q| q.asked(&st))
     }
@@ -1084,7 +1621,7 @@ impl ReadFile {
     /// file that stopped for its profile question, or the linked files and the type of an answered
     /// one?
     pub fn read_left(&self) -> bool {
-        self.rest.is_some() || self.links_left.is_some()
+        self.rest.is_some() || self.links_left.is_some() || self.type_left
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
@@ -1093,12 +1630,23 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        self.finish_type()?;
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
-    /// Read the linked files and lay out the type of a file whose profile answer is applied
-    /// ([`Self::answer`]), once. A file still waiting for its answer is left as it is.
+    /// Lay out the type, once, after the linked files are read. A cancellation during the search for
+    /// the document's fonts leaves it to do.
+    fn finish_type(&mut self) -> Result<()> {
+        if self.type_left {
+            self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts)?;
+            self.type_left = false;
+        }
+        Ok(())
+    }
+
+    /// Read the linked files of a file whose profile answer is applied ([`Self::answer`]), once. A
+    /// file still waiting for its answer is left as it is.
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
@@ -1110,14 +1658,11 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
+        self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
-        for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
-            if !self.loaded.warnings.contains(&note) {
-                self.loaded.warnings.push(note);
-            }
-        }
+        self.type_left = true;
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
@@ -1190,6 +1735,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
     doc.title = file_name(name);
     let format = detect(name, bytes).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,
@@ -1203,6 +1749,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1213,14 +1760,55 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
+    attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
     }
     Ok(r)
 }
 
+/// Load fonts next to the file when enabled and measure its type in the available fonts, leaving out
+/// the composite fonts it can't use. A cancellation during the font search leaves the type and the
+/// warnings of `loaded` unchanged.
+fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
+    let db = FontDb::global();
+    // The composite fonts the document opens with, not those of the document still in front, which can
+    // be named like this one's fonts.
+    crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
+    let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
+    let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
+    vectorcraft_doc::cancel::check()?;
+    let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
+    if fonts_loaded {
+        db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+    }
+    for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
+    Ok(fonts)
+}
+
+/// Keep the fonts with the opened document and report the search in the reply.
+fn attach_document_fonts(s: &mut Session, reply: &mut Value, fonts: Option<crate::cmd::documentfonts::Loaded>) -> Result<()> {
+    if let Some((held, looked, notes)) = fonts {
+        if let Some(warnings) = reply["warnings"].as_array_mut() {
+            warnings.extend(notes.into_iter().map(Value::String));
+        }
+        let st = s.doc_mut()?;
+        st.looked_for_document_fonts = looked;
+        st.document_fonts = held;
+        if st.document_fonts.is_some() {
+            reply["documentFonts"] = json!(crate::cmd::documentfonts::rows(st.document_fonts.as_ref()));
+        }
+    }
+    Ok(())
+}
+
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
-/// from there) as a new untitled document. SVG sizing follows the File Handling preference.
+/// from there) as a new untitled document. New art starts with that document's default look, as in
+/// a document File › New makes. SVG sizing follows the File Handling preference.
 pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value> {
     let opts = LoadOptions {
         svg_sizing: if s.prefs.svg_import_standard_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
@@ -1236,7 +1824,33 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
-    open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
+    loaded.clear_resolved_link_warnings();
+    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true)? } else { None };
+    vectorcraft_doc::cancel::check()?;
+    let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    attach_document_fonts(s, &mut reply, fonts)?;
+    crate::cmd::newart::reset(s);
+    Ok(reply)
+}
+
+/// The native document `bytes`, which something other than a file holds (a library), as a new
+/// active document called `title`, without a file of its own and without unsaved changes →
+/// [`open_bytes`]'s result.
+pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<Value> {
+    let opts = LoadOptions::default();
+    let mut loaded = load_with("Stored.vectorcraft", bytes, &opts)?;
+    if loaded.format.id != "vectorcraft" {
+        return Err(err("not a VectorCraft document"));
+    }
+    loaded.doc.template = false;
+    loaded.doc.title = title.to_string();
+    loaded.doc.metadata.title = None;
+    let base = crate::cmd::links::LinkBase::file(None);
+    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
+    loaded.clear_resolved_link_warnings();
+    finish_type(&mut loaded, None, false)?;
+    open_loaded(s, loaded, links, None, &opts, false, false)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -1257,6 +1871,7 @@ fn open_loaded(
         warnings,
         restored,
         converted,
+        preview_only,
         native_pdf_compatible,
         native_has_preview,
         svg_physical_size,
@@ -1346,6 +1961,7 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     st.opened_text_as = text_as;
+    st.preview_only = preview_only;
     // Pages opened as links show the file's own text, and a PDF part that can't be read may leave
     // the editor's copy alone.
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy && !opts.link_pages;
@@ -1389,17 +2005,19 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
     let (options, aliases) = (given(&["page", "cropTo"]), given(&["pages", "crop"]));
-    if crate::file_access::in_script_command() && (options || aliases) {
-        // An importer plug-in receives only the params, so it cannot apply the pages or the crop
-        // box; `linkPages` reads the file with the built-in reader before any importer.
+    let cad_options = given(&["dxf"]);
+    if crate::file_access::in_script_command() && (options || aliases || cad_options) {
+        // PDF and CAD open options are for the built-in readers. `linkPages` uses the
+        // built-in reader before any importer.
         let link_pages = p.get("linkPages").and_then(Value::as_bool) == Some(true);
         let built_in = link_pages || super::importer::pick(src.name, &src.bytes, p)?.is_none();
-        let pdf = built_in
-            && (!options
-                || (detect(src.name, &src.bytes).is_some_and(|f| matches!(f.id, "pdf" | "ai" | "ait"))
-                    && !vectorcraft_pdf::is_postscript(&src.bytes)));
-        if !pdf {
+        let format = detect(src.name, &src.bytes).map(|f| f.id);
+        let pdf = built_in && (!options || (matches!(format, Some("pdf" | "ai" | "ait")) && !vectorcraft_pdf::is_postscript(&src.bytes)));
+        if (options || aliases) && !pdf {
             return Err(bad("document.open", "PDF open options require a PDF file"));
+        }
+        if cad_options && (!built_in || !matches!(format, Some("dxf" | "dwg" | "dwt"))) {
+            return Err(bad("document.open", "AutoCAD open options require a DXF or DWG file"));
         }
     }
     // A relative path is the file in the working directory: its folder is where relative links
@@ -1409,7 +2027,15 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let src = source(p, "file.newFromTemplate")?;
+    let src = match str_param(p, "path") {
+        Some(path) => Source { name: path, bytes: super::read_document_file(path)?, path: Some(path) },
+        None => {
+            if let Some(data) = str_param(p, "dataBase64") {
+                super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
+            }
+            source(p, "file.newFromTemplate")?
+        }
+    };
     let path = src.path.map(super::absolute_path);
     open_template(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.as_deref())
 }
@@ -1458,6 +2084,7 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
         || jxlread::is_jxl(bytes)
         || super::jp2read::is_jpeg2000(bytes)
         || super::heifread::is_heif(bytes)
+        || super::avifread::is_avif(bytes)
         || super::pxrread::is_pxr(bytes)
         || craft_image_codecs::detect(bytes).is_some()
         || super::tgaread::is_targa(bytes)
@@ -1467,11 +2094,13 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
 /// they are, with their ink amounts ([`ImageBlob::cmyk`]), except that ones storing one plane per
 /// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);
-/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA in the active color
-/// settings' CMYK, whichever of their extra channels is the alpha
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]). Opaque CMYK PSD/PSB merged images retain
-/// 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the native CMYK pixel and allocation limits;
-/// other CMYK composites use the RGBA decoder's allocation limit ([`psdread`]).
+/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA through the CMYK
+/// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
+/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
+/// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
+/// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
+/// limit and convert as those TIFFs do, and RGB ones keep the RGB ICC profile their file embeds
+/// ([`psdread::decode_tagged`]).
 /// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
@@ -1482,6 +2111,8 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// [`super::pxrread::decode`], which does the same.
 /// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
 /// by [`super::heifread::decode`], which does the same.
+/// An AVIF file is recognized by its `ftyp` brands ([`super::avifread::is_avif`]) and read by
+/// [`super::avifread::decode`], which does the same; its EXIF resolution sizes it.
 /// A Targa file, which starts with no signature, is recognized by its header
 /// ([`super::tgaread::is_targa`]) and becomes RGBA with the transparency it stores
 /// ([`super::tgaread::fix_alpha`]). An image stored as PNG whose decoded samples, or whose pixels
@@ -1500,6 +2131,17 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Photoshop layer when that layer reproduces its stored composite over white.
 /// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
+    read_raster(bytes, None)
+}
+
+/// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
+/// `file` instead of copying it.
+pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
+    read_raster(file, Some(file))
+}
+
+/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy.
+fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
@@ -1521,8 +2163,9 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             img.clip = clip;
             return Ok(img);
         }
-        let cms = vectorcraft_color::cms::active();
-        let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        let mut img = samples_png(img.into(), icc, ppi)?;
+        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {
@@ -1536,6 +2179,11 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
         let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
         return as_png(super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+    }
+    if super::avifread::is_avif(bytes) {
+        // The resolution is read from the EXIF item the decoder finds, with the container's turn.
+        let (img, avif_ppi) = super::avifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return as_png(img, None, avif_ppi);
     }
     if super::pxrread::is_pxr(bytes) {
         return as_png(super::pxrread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
@@ -1557,27 +2205,24 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
     let shown_ppi = ppi.map(|(x, y)| if quarter { (y, x) } else { (x, y) });
     if let Some(orientation) = orientation.filter(|_| matches!(f.id, "jpg" | "tiff"))
-        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi)
+        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi).map_err(err)?
     {
         return stored(tiff, "image/tiff", size, shown_ppi);
     }
     let kept = match f.id {
         _ if turned => None,
-        "png" | "jpg" | "gif" | "webp" => Some(bytes.to_vec()),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi),
+        "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
+        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map_err(err)?.map(Into::into),
         _ => None,
     };
     if let Some(kept) = kept {
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
         return stored(kept, f.mime, size, ppi);
     }
-    let extra_samples = || {
-        let cms = vectorcraft_color::cms::active();
-        vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
-    };
+    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes);
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
     let mut icc = None;
-    let mut img = match (f.id == "tiff").then(extra_samples).flatten() {
+    let mut img = match (f.id == "tiff").then(extra_samples).transpose().map_err(err)?.flatten() {
         Some(img) => image::DynamicImage::ImageRgba8(img),
         None => match (f.id == "tiff").then(|| vectorcraft_doc::cmyk::group3_tiff_rgba(bytes)).flatten() {
             Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
@@ -1686,7 +2331,7 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
     if u64::from(width) * u64::from(height) * 4 > MAX_RASTER_ALLOC {
         return Err(err(format!("an image of {width} × {height} pixels is too large to draw")));
     }
-    let texture = match blob.cmyk() {
+    let texture = match blob.try_cmyk().map_err(err)? {
         Some(inks) => {
             let cms = vectorcraft_color::cms::active();
             let rgba: Vec<u8> = (inks.data.as_chunks::<4>().0.iter())
@@ -1709,27 +2354,32 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(
+    bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+    mime: &'static str,
+    (width, height): (u32, u32),
+    ppi: Option<(f64, f64)>,
+) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }
-    let blob = ImageBlob::new(mime, bytes);
+    let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
 /// ([`png_with_clip`]).
-const CLIP_KEYWORD: &str = "VectorCraft clip";
+pub(super) const CLIP_KEYWORD: &str = "VectorCraft clip";
 
 /// Longest clipping path a PNG keeps (bytes of its JSON).
-const MAX_PNG_CLIP: usize = 16 << 20;
+pub(super) const MAX_PNG_CLIP: usize = 16 << 20;
 
 /// `img`, a PNG made from a PSD or PSB file, with `clip`, the clipping path that file names in the
 /// image's pixel space (even-odd): the image keeps it, and its PNG keeps it in a text chunk, so the
 /// Links commands know a clip group of that path as the file's ([`png_clip`]). A path whose JSON is
 /// longer than [`MAX_PNG_CLIP`] is left out, and the image comes in unclipped.
-fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
+pub(super) fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
     let Some(clip) = clip else { return img };
     let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return img };
     let png = vectorcraft_render::encode::png::with_text(img.blob.bytes.to_vec(), &[(CLIP_KEYWORD, json.into())]);
@@ -1871,6 +2521,13 @@ pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
     image_doc(name, raster_image(bytes)?)
 }
 
+/// [`raster_doc`], with what the image leaves out of its file ([`RasterImage::note`]).
+fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String>)> {
+    let mut img = raster_image(bytes)?;
+    let note = img.note.take();
+    Ok((image_doc(name, img)?, note))
+}
+
 /// [`raster_doc`] of an image already read.
 fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
@@ -1907,7 +2564,7 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading
@@ -1972,29 +2629,210 @@ pub fn losses_summary(losses: &[String]) -> String {
     what
 }
 
+/// The real path of the file at `path` when it is there. An export makes the folders its files go
+/// in, so a `..` after a folder that is not there yet leads back out of it: that folder and its `..`
+/// are left out.
+fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let mut at = std::path::PathBuf::new();
+    // How many of the last names of `at` are not there.
+    let mut missing = 0_usize;
+    for component in path.components() {
+        if component == Component::ParentDir && missing > 0 {
+            at.pop();
+            missing -= 1;
+            continue;
+        }
+        at.push(component);
+        let gone = || std::fs::symlink_metadata(&at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if missing > 0 || gone() {
+            missing += 1;
+        }
+    }
+    std::fs::canonicalize(at).ok()
+}
+
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
+    match (real_file(a.as_ref()), real_file(b.as_ref())) {
+        (Some(a), Some(b)) => a == b || same_identity(&a, &b),
         _ => a == b,
     }
 }
 
-/// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
-/// and inode, on Windows by volume and file index.
-fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// Some files that are there, resolved once so that many others can be compared with them as
+/// [`same_file`] does.
+pub(crate) struct KnownFiles {
+    paths: std::collections::HashSet<std::path::PathBuf>,
+    /// The [`file_id`] of each.
+    ids: std::collections::HashSet<(u64, u64)>,
+}
+
+impl KnownFiles {
+    pub(crate) fn new<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
+        let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| real_file(f.as_ref())).collect();
+        let ids = paths.iter().filter_map(|p| file_id(p)).collect();
+        Self { paths, ids }
+    }
+
+    /// Whether the file `path`, when it is there, is one of them, or of the files that have
+    /// replaced them since at the same paths.
+    pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
+        let Some(path) = real_file(path) else { return false };
+        if self.paths.contains(&path) {
+            return true;
+        }
+        let Some((id, names)) = file_identity(&path) else { return false };
+        // Only a file with several names can be one of them by another name.
+        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id)))
+    }
+}
+
+/// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,
+/// its volume serial number and file index on Windows, where it is opened for them with no read or
+/// write access. None where the system gives none.
+fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    file_identity(path).map(|(id, _)| id)
+}
+
+/// The [`file_id`] of the file at `path` and how many names it has.
+fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        std::fs::metadata(path).ok().map(|m| ((m.dev(), m.ino()), m.nlink()))
     }
     #[cfg(windows)]
     {
-        ::same_file::is_same_file(a, b).unwrap_or(false)
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        let info = winapi_util::file::information(&file).ok()?;
+        Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (a, b);
-        false
+        let _ = path;
+        None
+    }
+}
+
+/// Are the existing files `a` and `b` one file under two names (hard links)?
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(test)]
+mod document_font_tests {
+    use super::*;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-canceled-search");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let family = "Beside Canceled Sans";
+        let text = format!(r#"<text x="10" y="130" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{text}</svg>"#);
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": true}), true, false).unwrap();
+        assert!(!file.read_left());
+        // The state the linked files leave when the cancellation comes during the font search.
+        file.document_fonts = None;
+        file.type_left = true;
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideCanceledSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Canceled.ttf"), font).unwrap();
+
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(scope(&token, None, || file.finish_read()), Err(crate::EngineError::Cancelled)));
+        assert!(file.read_left() && file.links_left.is_none(), "only the type is left");
+        assert!(file.document_fonts.is_none());
+        file.finish_read().unwrap();
+        assert!(!file.read_left());
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the fonts were looked for again");
+    }
+
+    /// Once the fonts next to a file load, the note on its missing fonts still names one that only the
+    /// document in front has, as a composite font.
+    #[test]
+    fn a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read() {
+        use vectorcraft_text::MISSING_FONTS_NOTE;
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-composite-note");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let (beside, composite) = ("Beside Noted Sans", "Beside Noted Composite");
+        let font = vectorcraft_text::test_fonts::named_copy(true, (beside, "Regular", "Version 1.000", "BesideNotedSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Noted.ttf"), font).unwrap();
+        let mut front = Session::new();
+        front.execute("file.new", &json!({})).unwrap();
+        let fonts = json!([{"name": composite, "parts": {"kanji": {"font": "Source Sans 3"}}}]);
+        front.execute("type.compositeFonts.set", &json!({"fonts": fonts})).unwrap();
+        assert!(FontDb::global().composite_font(composite).is_some(), "CONTROL: the composite font is in use");
+
+        let text = |y, family| format!(r#"<text x="10" y="{y}" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{}{}</svg>"#, text(50, beside), text(90, composite));
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": false}), true, false).unwrap();
+        // An importer's note, from before the fonts next to the file load.
+        file.loaded.warnings = vec![format!("{MISSING_FONTS_NOTE}: {beside}, {composite}")];
+        file.opts.load_document_fonts = true;
+        file.type_left = true;
+        file.finish_read().unwrap();
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the font next to the file loaded");
+        assert_eq!(file.loaded.warnings, [format!("{MISSING_FONTS_NOTE}: {composite}")]);
+    }
+
+    #[test]
+    fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {
+        let dir = vectorcraft_testkit::TempDir::new("beside-pdf-measurement");
+        let folder = dir.join("Fonts");
+        std::fs::create_dir(&folder).unwrap();
+        let family = "Beside Measured Pdf";
+        let name = "Beside-Measured-Pdf-Regular";
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", name)).unwrap();
+        std::fs::write(folder.join("Measured.ttf"), font).unwrap();
+        let page = PdfPage {
+            resources: format!(
+                "/Font << /F << /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding \
+                 /FirstChar 109 /LastChar 109 /Widths [500] >> >>"
+            ),
+            ..PdfPage::new(300.0, 200.0, "BT /F 24 Tf 20 50 Td (mmmmmmm) Tj ET")
+        };
+        let bytes = pdf_with(&[page], &[], None);
+        let path = dir.join("measurement.pdf").to_string_lossy().into_owned();
+        let read = |use_fonts| {
+            read_for_open("measurement.pdf", &bytes, Some(path.clone()), &json!({"textAs": "text", "loadDocumentFonts": use_fonts}), false, false)
+                .unwrap()
+        };
+        let before = read(false);
+        let after = read(true);
+        assert!(after.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()));
+        let first_text = |d: &Document| {
+            let mut text = None;
+            d.walk(|n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && text.is_none()
+                {
+                    text = Some((**t).clone());
+                }
+            });
+            text.unwrap()
+        };
+        let before = first_text(before.document());
+        let after = first_text(after.document());
+        let mut measured = before.clone();
+        crate::cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
+        assert!(before.cached_bounds.is_some());
+        assert_ne!(before.cached_bounds, measured.cached_bounds, "the font changes the bounds");
+        assert_eq!(after.cached_bounds, measured.cached_bounds);
     }
 }

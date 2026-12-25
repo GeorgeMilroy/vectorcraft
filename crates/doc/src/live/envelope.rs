@@ -1,6 +1,7 @@
-use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
+use super::expand::{Hooks, Outliner, Warper, map_node, placement_size, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
+use crate::pattern::MaskScope;
 use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
@@ -44,7 +45,8 @@ pub enum EnvelopeKind {
         path: PathData,
         /// The anchors (indices into the outline, the path's largest subpath, in its own order)
         /// at the top left, top right, bottom right and bottom left corners, as a saved file gives
-        /// them. `None`: the corners are found from the outline.
+        /// them or as the first edit of the outline found them. `None`: the corners are found from
+        /// the outline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<[u32; 4]>,
     },
@@ -196,6 +198,11 @@ static TYPE_INK: std::sync::OnceLock<(TypeInk, crate::hit::LiveInputs)> = std::s
 pub fn set_type_ink(f: TypeInk, inputs: crate::hit::LiveInputs) {
     // Already set: the same measure, registered by another session, an import or a renderer.
     let _ = TYPE_INK.set((f, inputs));
+}
+
+/// The number registered with [`set_type_ink`] now, `None` while nothing is registered.
+pub(crate) fn type_ink_inputs() -> Option<u64> {
+    TYPE_INK.get().map(|(_, inputs)| inputs())
 }
 
 /// How many entries each table of [`TypeInks`] holds before it is emptied.
@@ -365,11 +372,17 @@ fn type_ink(n: &Arc<Node>, t: &crate::TextObject, m: Affine, projection: Option<
 }
 
 /// Add to `typed` the address of `n` and of each group and layer in it that holds type, which
-/// [`content_box`] measures by its glyphs; is there type in `n`? One walk of the tree.
+/// [`content_box`] measures by its glyphs; is there type in `n`? A clip group with a live object in
+/// its clipping path that clips only in part ([`Node::clips_in_part`]) counts as type, since the
+/// shapes that object clips by are evaluated on the page, as an envelope bends them.
 fn find_type(n: &Node, typed: &mut std::collections::HashSet<usize>) -> bool {
     let holds = match &n.kind {
         NodeKind::Text(_) => true,
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().fold(false, |holds, c| find_type(c, typed) | holds),
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+            let by_shapes = children.first().filter(|c| *clip && !c.clips_by_overlap() && !c.extras().clip_pieces);
+            let in_part = by_shapes.is_some_and(|c| c.holds_clip_in_part());
+            children.iter().fold(in_part, |holds, c| find_type(c, typed) | holds)
+        }
         _ => false,
     };
     if holds {
@@ -459,13 +472,24 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             // A clipping path that paints strokes over the clip edge, as in `Node::visual_bounds`.
             let clip = children.first()?;
-            content_box_in(
-                clip,
-                stroked && matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)),
-                to,
-                typed,
-                blank_type_box,
-            )
+            let stroked = stroked && matches!(clip.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+            let measure = |n: &Arc<Node>| content_box_in(n, stroked, to, typed, blank_type_box);
+            if stroked {
+                return measure(clip);
+            }
+            if clip.clips_by_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
+                return moved_into(clip, to).clip_box(None);
+            }
+            // Type in the clipping path is measured by its glyphs. Only the objects that shape the
+            // region count, as in `Node::clip_box`, and a live one that clips only in part counts by
+            // the shapes it clips by, which `typed` does not know.
+            clip.clip_objects().into_iter().fold(None, |acc, n| {
+                let b = match n.evaluated_clip() {
+                    Some(shapes) => content_set_box(&shapes.sources, false, to, blank_type_box),
+                    None => measure(n),
+                };
+                craft_geom::union_opt(acc, b)
+            })
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -599,11 +623,16 @@ pub fn smooth_handles(rows: u32, cols: u32, points: &[Point]) -> Vec<[Vec2; 4]> 
     out
 }
 
+/// Whether `count` points form a nonempty mesh envelope grid of `rows` by `cols` patches.
+pub fn valid_envelope_grid_size(rows: u32, cols: u32, count: usize) -> bool {
+    rows != 0 && cols != 0 && grid_len(rows, cols) == Some(count)
+}
+
 /// A mesh envelope's grid (`rows`×`cols` patches, `points` and their `handles`; without handles
 /// the smooth ones, see [`smooth_handles`]) as a gradient mesh with black points: what the
 /// canvas draws and the Mesh tool and Direct Selection edit. `None` for a malformed grid.
 pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4]]) -> Option<GradientMesh> {
-    if rows == 0 || cols == 0 || grid_len(rows, cols) != Some(points.len()) {
+    if !valid_envelope_grid_size(rows, cols, points.len()) {
         return None;
     }
     let smooth;
@@ -633,7 +662,8 @@ pub fn envelope_of(doc: &crate::Document, id: NodeId) -> Option<&Node> {
 
 /// What a selected envelope shows on the canvas: its mesh lines (a warp's surface on its
 /// [`warp_grid`], a mesh envelope's own grid) or its top object's outline, and for a warp or mesh
-/// envelope the grid to edit (its points and handles; none while its contents are edited).
+/// envelope the grid to edit (its points and handles; none while its contents are edited). A top
+/// object's outline is edited by its own anchors ([`super::envelope_outline`]).
 pub fn envelope_overlay(n: &Node) -> Option<(PathData, Option<GradientMesh>)> {
     let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return None };
     let points = |grid: GradientMesh| (!*editing).then_some(grid);
@@ -840,7 +870,7 @@ pub(super) fn expand_envelope(
     // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
     let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
     let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
-        if !reserve_placement_work(|| members.clone().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
+        if !reserve_placement_work(|| members.clone().map(|n| placement_size(n)).fold(0, usize::saturating_add)) {
             return vec![];
         }
         return members
@@ -862,8 +892,9 @@ pub(super) fn expand_envelope(
         type_outlines: false,
         prepaid: None,
         hidden: false,
+        scope: MaskScope::default(),
     };
-    members.map(|c| map_node(c, &w)).collect::<Option<Vec<_>>>().unwrap_or_default()
+    members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.

@@ -413,6 +413,51 @@ proptest! {
     }
 
     #[test]
+    fn cdr_mutated_tile_fills_open_and_place_without_panicking(
+        two_color: bool,
+        size in prop::array::uniform2(prop_oneof![Just(0i32), Just(1), 200i32..200_000, Just(i32::MAX), any::<i32>()]),
+        start in prop::array::uniform2(0u16..120),
+        flags: u8,
+        inside: bool,
+        cut in 512usize..4096,
+        edits in prop::collection::vec((0usize..4096, any::<u8>()), 0..16),
+    ) {
+        use craft_cdr::synth::{self, Bitmap, V, chunk, list};
+        // Two shapes filled with the tiles of one two-color pattern or one bitmap.
+        let v = V(1300);
+        let inks = [synth::color(2, [0, 100, 0, 0]), synth::color(5, [0, 0, 255, 0])];
+        let fill = v.tiles(1, synth::Tile { picture: 9, size, start, stagger: 0, flags }, two_color.then_some(inks));
+        let picture = if two_color {
+            synth::bmpf(9, 8, &[vec![0b1010_0000], vec![0b0000_1111]])
+        } else {
+            synth::bmp(v, 9, &Bitmap { model: 5, bpp: 8, width: 3, height: 2, palette: vec![], rows: vec![vec![0, 128, 255], vec![1, 2, 3]] }, None)
+        };
+        let shape = |extra: Option<(u32, Vec<u8>)>, matrix| {
+            let mut args = vec![(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(40.0, 40.0, 0.0))];
+            args.extend(extra);
+            synth::object(v, 1, &args, matrix)
+        };
+        let shapes = vec![shape(inside.then(|| synth::container(0x77)), None), shape(None, Some([0.0, 2.0, -2.0, 0.0, 10.0, 10.0]))];
+        let body = vec![
+            chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()),
+            list(b"doc ", vec![list(b"filt", vec![chunk(b"fild", fill)]), list(b"bmpt", vec![picture]), synth::clpt(vec![(0x77, vec![shape(None, None)])])]),
+            synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", shapes)]),
+        ];
+        let mut bytes = synth::riff(1300, &body);
+        let n = bytes.len();
+        for (at, b) in edits { bytes[at % n] = b; }
+        bytes.truncate(cut);
+        survive("CDR drawing with tile fills", || vectorcraft_engine::cmd::fileio::load("x.cdr", &bytes).ok().map(|l| l.doc))?;
+        let r = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+            let p = json!({"name":"x.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("file.place", &p));
+        });
+        prop_assert!(r.is_ok(), "placing a CDR drawing with tile fills panicked: {:?}", r.err());
+    }
+
+    #[test]
     fn cdr_garbage_opens_and_places_without_panicking(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
         let mut bytes = b"RIFF".to_vec();
         bytes.extend(((4 + tail.len()) as u32).to_le_bytes());
@@ -732,6 +777,171 @@ proptest! {
         let bytes = affinity_sample_file(&stream, embedded.as_deref());
         survive(s.name, || vectorcraft_engine::cmd::fileio::load("x.af", &bytes).ok().map(|l| l.doc))?;
     }
+    #[test]
+    fn freehand_garbage_never_panics(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
+        let mut bytes = b"AGD4".to_vec();
+        bytes.extend(tail);
+        prop_assert_ne!(freehand_artboards("FreeHand garbage", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_mutated_files_render_and_export(
+        edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16),
+        cut in 0usize..4000,
+    ) {
+        let mut bytes = vectorcraft_freehand::synth::demo();
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        let keep = cut.max(8).min(bytes.len());
+        bytes.truncate(keep);
+        prop_assert_ne!(freehand_artboards("FreeHand mutated", &bytes)?, Some(0));
+    }
+
+    // Shallow shared records through the importer: group A_k names List[A_{k-1}, A_{k-1}].
+    // Depth stays under 8 so the default work budget is not asked to build millions of items.
+    #[test]
+    fn freehand_shared_records_render_and_export(levels in 1u32..8) {
+        let bytes = vectorcraft_freehand::synth::shared_groups(levels);
+        prop_assert_eq!(freehand_artboards("FreeHand shared records", &bytes)?, Some(1));
+    }
+
+    // A few modest paths, and a short compound-path child list, through the importer.
+    // The counts stay under the default geometry and work budgets.
+    #[test]
+    fn freehand_many_paths_render_and_export(paths in 1u32..6, nodes in 2u32..6) {
+        let bytes = vectorcraft_freehand::synth::many_paths(paths, nodes);
+        prop_assert_eq!(freehand_artboards("FreeHand many paths", &bytes)?, Some(1));
+    }
+
+    #[test]
+    fn freehand_compound_children_render_and_export(children in 1u32..6, nodes in 2u32..6) {
+        let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
+        prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
+    }
+
+    #[test]
+    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
+        let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
+        prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
+        // The text itself opens as one line of type on a path, or as nothing when it is empty.
+        let doc = vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).unwrap().doc;
+        let mut lines: Vec<String> = Vec::new();
+        doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Text(t) = &n.kind
+                && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+            {
+                lines.push(t.runs.iter().map(|r| r.text.as_str()).collect());
+            }
+        });
+        let pdf = vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::default());
+        prop_assert!(pdf.is_ok(), "{:?}", pdf.err());
+        prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
+    }
+
+    // Whatever the placed file holds, the drawing around it opens.
+    #[test]
+    fn freehand_placed_files_render_and_export(file in prop::collection::vec(any::<u8>(), 0..256), bmp in any::<bool>(), version in 8u8..=11) {
+        let mut file = file;
+        if bmp {
+            file.splice(0..0, *b"BM");
+        }
+        let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
+        prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
+    }
+}
+
+/// Run the same import, render and export checks for every input. Damaged files
+/// may be refused, but each intact fixture must actually open its one page.
+fn freehand_artboards(what: &str, bytes: &[u8]) -> Result<Option<usize>, TestCaseError> {
+    let mut count = None;
+    survive(what, || {
+        let loaded = vectorcraft_engine::cmd::fileio::load("x.fh9", bytes).ok()?;
+        count = Some(loaded.doc.artboards.len());
+        Some(loaded.doc)
+    })?;
+    Ok(count)
+}
+
+#[test]
+fn deeply_nested_freehand_groups_and_cycles_are_read_within_the_cap() {
+    let deep = vectorcraft_freehand::synth::nested_groups(10_000);
+    let cycle = vectorcraft_freehand::synth::cyclic_groups();
+    let symbol = vectorcraft_freehand::synth::cyclic_symbol();
+    on_a_small_stack(move || {
+        let (doc, warnings) = open_deep("deep.fh9", &deep).expect("10_000 groups open or the reader refuses them before they overflow");
+        assert!(merged(&warnings) || warnings.iter().any(|w| w.contains("deeply nested")), "{warnings:?}");
+        assert!(!doc.too_deep(None));
+        open_deep("cycle.fh9", &cycle).expect("a group cycle opens");
+        open_deep("symbol.fh9", &symbol).expect("a symbol cycle opens");
+    });
+}
+
+/// Group `A_k` names `List[A_{k-1}, A_{k-1}]` for k = 1..=63, with one path at the bottom.
+/// About 130 records, and about 2^63 visits if sharing is walked again. The reader's work
+/// budget is tightened here (the importer's default `max_items` is 2_000_000) so the test
+/// stops quickly, without a panic, and the built tree stays inside that budget.
+#[test]
+fn shared_freehand_records_sixty_three_deep_stay_inside_the_work_budget() {
+    let bytes = vectorcraft_freehand::synth::shared_groups(63);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let limits = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let read = vectorcraft_freehand::read(&bytes, limits);
+    let err = read.expect_err("refuse a drawing that cannot be fully built within the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
+}
+
+/// Thousands of modest paths. Each one is a few cubics; together they pass the object budget
+/// and miss the geometry budget. The read must fail quickly, before that geometry is built.
+#[test]
+fn many_modest_freehand_paths_stop_at_the_geometry_budget() {
+    let bytes = vectorcraft_freehand::synth::many_paths(4_000, 8);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let limits = vectorcraft_freehand::Limits { max_geometry: 256, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&bytes, limits).expect_err("many paths over the geometry budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
+    let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::many_paths(4, 4), limits).expect("four paths fit");
+    let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
+    assert!(n <= limits.max_geometry, "built {n} cubics, budget {}", limits.max_geometry);
+}
+
+/// One compound path whose child list repeats a single path. The children have to spend the
+/// object budget and the geometry budget. Either cap, tightened, fails the read quickly.
+#[test]
+fn compound_freehand_children_stop_at_the_work_and_geometry_budgets() {
+    // One child list fits in the object cap. Two copies of the compound walk it again and do not.
+    let bytes = vectorcraft_freehand::synth::repeated_compound(3_000, 8, 2);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let work = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&bytes, work).expect_err("compound children over the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
+
+    let geometry = vectorcraft_freehand::Limits { max_geometry: 40, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(4_000, 8), geometry)
+        .expect_err("compound children over the geometry budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
+    let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(3, 4), geometry).expect("three children fit");
+    let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
+    assert!(n <= geometry.max_geometry, "built {n} cubics, budget {}", geometry.max_geometry);
+}
+
+fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
+            vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
+            vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
+            vectorcraft_freehand::Item::Text(_) | vectorcraft_freehand::Item::Image(_) => 0,
+        })
+        .sum()
+}
+
+fn freehand_path_cubics(path: &vectorcraft_freehand::Path) -> usize {
+    path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
 /// Import must not panic; whatever comes back must render and export without panicking either.
@@ -750,7 +960,8 @@ fn survive(what: &str, import: impl FnOnce() -> Option<Document>) -> Result<(), 
             let _ = vectorcraft_format::save_file(&d);
         }
     });
-    r.map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))
+    prop_assert!(r.is_ok(), "{what}: panicked: {}", r.err().unwrap_or_default());
+    Ok(())
 }
 
 fn rich_doc() -> Document {
@@ -856,6 +1067,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
         "onload",
@@ -1254,6 +1466,7 @@ proptest! {
     /// without a panic from hostile font dictionaries, `ToUnicode` maps of any text, and forms that
     /// draw themselves.
     #[test]
+    // test-lint: allow only-weak fuzz test; is_ok on catch_quiet's result is the check that reading the widths did not panic
     fn pdf_font_widths_never_panic(
         fonts in prop::collection::vec(arb_width_font(), 1..4),
         cmap in prop::collection::vec(prop::sample::select(vec![
@@ -1698,9 +1911,9 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
-/// document, moved into its first group and next to its kind's last item, a colour and the
-/// selection added into that group next to the first ones, the group moved and deleted and the
-/// library exported (#926).
+/// document, moved into its first group and next to its kind's last item, two color themes added
+/// to the swatches, a colour and the selection added into that group next to the first ones, the
+/// group moved and deleted and the library exported (#926).
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1709,13 +1922,22 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         for (list, kind, key) in [
             ("graphics", "graphic", "id"),
             ("colors", "fillColor", "name"),
+            ("colorThemes", "colorTheme", "name"),
             ("gradients", "fillGradient", "name"),
             ("patterns", "fillPattern", "name"),
             ("charStyles", "charStyle", "name"),
             ("paraStyles", "paraStyle", "name"),
+            ("texts", "text", "name"),
         ] {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
+                // Opened for editing, changed and saved back into the library, then closed.
+                if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
+                    let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
+                    let _ = no_panic(s.execute("document.save", &json!({})));
+                    let closed = no_panic(s.execute("file.close", &json!({})));
+                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
+                }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));
                 // Next to the last item of its kind, whatever group that is in.
@@ -1724,6 +1946,9 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
                     let _ = no_panic(s.execute("library.moveItem", &json!({"library": lib, "kind": kind, "item": item[key], side: last})));
                 }
             }
+        }
+        for theme in got["colorThemes"].as_array().into_iter().flatten().take(2) {
+            let _ = no_panic(s.execute("library.addToSwatches", &json!({"library": lib, "item": theme["name"]})));
         }
         // Added where the panel drops it: into the first group, next to the first colour and graphic.
         let group = &got["groups"][0]["name"];
@@ -1741,7 +1966,8 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// A Libraries panel library of the rich document's first object (a graphic) and its gradient, a
-/// colour, a pattern, its type's character and paragraph styles and a group, exported, made once.
+/// colour, a color theme with a tint of a spot ink, a pattern, its type's character and paragraph
+/// styles, a text item and a group, exported, made once.
 fn saved_library() -> String {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -1750,6 +1976,9 @@ fn saved_library() -> String {
         let first = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
         let g = s.execute("library.add", &json!({"kind": "graphic", "ids": [first]})).unwrap()["id"].clone();
         s.execute("library.add", &json!({"kind": "fillColor", "color": "#336699"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Fuzz ink", "color": "#cc3300", "spot": true})).unwrap();
+        s.execute("swatch.newGroup", &json!({"name": "Theme", "colors": ["#336699", {"swatch": "Fuzz ink", "tint": 40}]})).unwrap();
+        s.execute("library.add", &json!({"kind": "colorTheme", "colorGroup": "Theme"})).unwrap();
         s.execute("library.add", &json!({"kind": "fillGradient", "ids": [first]})).unwrap();
         s.execute("select.set", &json!({"ids": [first]})).unwrap();
         s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 200, "height": 150})).unwrap();
@@ -1759,6 +1988,8 @@ fn saved_library() -> String {
         for kind in ["charStyle", "paraStyle"] {
             s.execute("library.add", &json!({"kind": kind})).unwrap();
         }
+        let type_object = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Fuzz\ntext"})).unwrap()["id"].clone();
+        s.execute("library.add", &json!({"kind": "text", "ids": [type_object]})).unwrap();
         s.execute(
             "library.createGroup",
             &json!({"name": "Logos", "items": [{"kind": "graphic", "item": g}, {"kind": "fillColor", "item": "#336699"}]}),
@@ -2033,6 +2264,7 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_garbage_never_panics(s in ".{0,300}", head in prop::sample::select(vec![
         "",
         "<variableSets>",
@@ -2044,6 +2276,7 @@ proptest! {
     }
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
         variable_library("variable library bytes", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}))?;
     }
@@ -2051,6 +2284,7 @@ proptest! {
     /// The library cut short and with characters replaced, then with `nest` elements nested in one
     /// another inside its `svg` element.
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn mutated_variable_libraries_never_panic(
         cut in 0usize..1_200,
         edits in prop::collection::vec((0usize..1_200, prop::sample::select(vec!['<', '>', '"', '/', '=', '&', ';', '!', '[', ']', 'p', 'x', ' '])), 0..10),
@@ -2164,6 +2398,9 @@ fn arb_aia_token() -> impl Strategy<Value = Vec<u8>> {
             "/value",
             "/key",
             "/type",
+            "/unit",
+            "/useRulersIn1stQuadrant",
+            "/showDialog",
             "/x",
             "/version",
         ])
@@ -2173,7 +2410,8 @@ fn arb_aia_token() -> impl Strategy<Value = Vec<u8>> {
         "[a-z ()\\\\]{0,12}".prop_map(|t| format!("({t})").into_bytes()),
         prop::sample::select(vec!["(", ")", "\\", "[ 2 4142 ]", "[ 3 41 4", "[ 1 zz ]", "[", "]", "< 2 0a0b >", "<", ">", "2.5"])
             .prop_map(|t| t.as_bytes().to_vec()),
-        prop::sample::select(vec!["[ 2 c328 ]", "(ustring)", "(boolean)"]).prop_map(|t| t.as_bytes().to_vec()),
+        prop::sample::select(vec!["-0.5", "1.5e2", "1e999", "inf", "1.2.3", "-"]).prop_map(|t| t.as_bytes().to_vec()),
+        prop::sample::select(vec!["[ 2 c328 ]", "(ustring)", "(boolean)", "(unit real)"]).prop_map(|t| t.as_bytes().to_vec()),
         prop::sample::select(vec!["{", "}", "\r\n", "\r", "\n"]).prop_map(|t| t.as_bytes().to_vec()),
         prop::sample::select(vec![vec![0u8], vec![0xFF, 0xFE], vec![0xC3]]),
     ]
@@ -3021,9 +3259,40 @@ proptest! {
             let mut s = vectorcraft_engine::Session::new();
             let params = json!({"name": "a.heic", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
             let _ = no_panic(s.execute("document.open", &params));
+            // A document to place in, also when the open failed.
+            no_panic(s.execute("file.new", &json!({"width": 100, "height": 100}))).unwrap();
             let _ = no_panic(s.execute("file.place", &params));
         });
         prop_assert!(result.is_ok(), "a.heic: panicked: {:?}", result.err());
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Mutated AVIF boxes and AV1 data must return errors rather than unwind.
+    #[test]
+    fn mutated_avif_files_do_not_panic(which in 0usize..4, cut in 0usize..700, edits in prop::collection::vec((0usize..700, any::<u8>()), 0..8)) {
+        let mut bytes = match which {
+            0 => include_bytes!("fixtures/avif/quadrants.avif").to_vec(),
+            1 => include_bytes!("fixtures/avif/quadrants-alpha.avif").to_vec(),
+            2 => include_bytes!("fixtures/avif/quadrants-grid.avif").to_vec(),
+            // Its EXIF item and `irot` are read for the resolution.
+            _ => include_bytes!("fixtures/avif/wide-rotated-300x150.avif").to_vec(),
+        };
+        for (at, byte) in edits {
+            if let Some(slot) = bytes.get_mut(at) { *slot = byte; }
+        }
+        bytes.truncate(cut);
+        let result = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            let params = json!({"name": "a.avif", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("document.open", &params));
+            // A document to place in, also when the open failed.
+            no_panic(s.execute("file.new", &json!({"width": 100, "height": 100}))).unwrap();
+            let _ = no_panic(s.execute("file.place", &params));
+        });
+        prop_assert!(result.is_ok(), "a.avif: panicked: {:?}", result.err());
     }
 }
 
@@ -3665,8 +3934,9 @@ fn ccitt_images_eps() -> String {
         .to_string()
 }
 
-/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white, `.` left
-/// clear by the mask), without a warning.
+/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white), without a
+/// warning. The image comes in as it is; the image mask as a grayscale image of what it paints
+/// (black, the rest white) that its fill color colorizes (`colorized:`).
 #[test]
 fn the_ccitt_images_fixture_reads_both_images() {
     let r = vectorcraft_eps::import(ccitt_images_eps().as_bytes()).unwrap();
@@ -3698,10 +3968,11 @@ fn the_ccitt_images_fixture_reads_both_images() {
                 })
                 .unwrap()
                 .to_rgba8();
-            found.push(px.pixels().map(shade).collect::<String>());
+            let rows = px.pixels().map(shade).collect::<String>();
+            found.push(if n.extras().colorize.is_some() { format!("colorized:{rows}") } else { rows });
         }
     });
-    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "..BBBB....BBBB..BBBBBBBB"]);
+    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "colorized:wwBBBBwwwwBBBBwwBBBBBBBB"]);
 }
 
 /// An EPS with CMYK images that the PostScript interpreter reads: a CMYK JPEG through `DCTDecode`
@@ -3793,6 +4064,7 @@ fn arb_ps_token() -> impl Strategy<Value = String> {
             // Masked images.
             "<< /ImageType 3 /InterleaveType 1 /DataDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /ImageMatrix [2 0 0 2 0 0] /DataSource (abcdefghijklmnop) >> /MaskDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 1 /ImageMatrix [2 0 0 2 0 0] >> >>",
             "<< /ImageType 3 /InterleaveType 2 /DataDict << /ImageType 1 /Width 3 /Height 1 /BitsPerComponent 8 /ImageMatrix [3 0 0 1 0 0] /DataSource (abcdefghijklmnop) >> /MaskDict << /ImageType 1 /Width 3 /Height 5 /BitsPerComponent 1 /ImageMatrix [3 0 0 5 0 0] >> >>",
+            "<< /ImageType 3 /InterleaveType 1 /DataDict << /ImageType 1 /Width 65535 /Height 65535 /BitsPerComponent 16 /ImageMatrix [1 0 0 1 0 0] /DataSource (ab) >> /MaskDict << /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 1 /ImageMatrix [1 0 0 1 0 0] >> >>",
             "<< /ImageType 4 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] /ImageMatrix [2 0 0 2 0 0] /MaskColor [97 98 99 100] /DataSource (abcdefghijklmnop) >>",
             "2 2 8 [2 0 0 2 0 0] (abcdefghijklmnop) false 4 colorimage",
             // Type 3 fonts and the show operators that space their glyphs.
@@ -3807,9 +4079,15 @@ fn arb_ps_token() -> impl Strategy<Value = String> {
             "/a 1 def save /a 2 def", "restore", "save dup restore", "1 dict save exch /k 1 put", "cachestatus", "/n 0 def save /n n 1 add store",
             // Executable strings and keys other than names (PLRM 3rd ed., `cvx`, `load`).
             "(>>) cvx", "(1 2 add) cvx exec", "(x) cvx dup exec", "0 load", "1 { } def", "(mark) cvx cvlit",
+            // What the interpreter is, run by name and looked up.
+            "statusdict", "/product", "/revision", "/version", "product", "version", "revision", "serialnumber", "known", "anchorsearch",
+            "statusdict /product get (V) anchorsearch", "systemdict /version get cvr", "statusdict begin",
             // CID-keyed fonts found by name over predefined CMaps, horizontal and vertical.
             "/Ryumin-Light-90ms-RKSJ-H", "/Ryumin-Light-EUC-V", "/Ryumin-Light-H", "/GBT-EUC-H", "/KSCms-UHC-V", "/UniJIS-UTF16-V",
-            "[/Ryumin-Light]", "composefont", "<93fa967b8540fd0d41>", "<c7d1a4a4467c>"
+            "[/Ryumin-Light]", "composefont", "<93fa967b8540fd0d41>", "<c7d1a4a4467c>",
+            // CID-keyed fonts the file only names over Identity CMaps, and their character collections.
+            "/Ryumin-Light-Identity-H", "/STSong-Light--Identity-V", "/Identity-H", "<0cd4ffff0022005f>", "/CIDSystemInfo",
+            "<< /Registry (Adobe) /Ordering (Japan1) /Supplement 0 >>", "/CIDFontType", "/CIDFont", "defineresource"
         ])
         .prop_map(str::to_string),
     ]
@@ -4697,9 +4975,10 @@ fn editing_text() -> String {
         "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceCMYK XN\n[ 4 0 0 4 10 30 ] 2 1 0 Xh\n[ 4 0 0 4 10 30 ] 0 0 2 1 2 1 8 4 1 0 0 0 4 4 0 0\n\
          %%BeginData: 18\rXI\nff000000000000ff80ff\n%%EndData\nXH\n%AI5_EndRaster\nN"
             .into(),
-        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex.
+        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex: it
+        // ends with `F`, as Illustrator writes a mask it colorizes (`N` leaves one black).
         "0 0 0 1 (Black global) 0.4 0 Xk\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 4 0 0 4 10 30 ] 9 2 0 Xh\n\
-         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nN"
+         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nF"
             .into(),
     ]
     .join("\n");
@@ -5430,6 +5709,54 @@ proptest! {
         survive("hostile .ai warped type", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
+    /// A `.ai` whose freeform gradient is damaged or hostile: any counts, colors, places and turn, on
+    /// an object of any size, the text cut short.
+    #[test]
+    fn ai_freeform_gradients_never_panic(
+        counts in (0usize..4, 0usize..3, 0usize..4),
+        said in (0i64..5, -1i64..4, 0i64..5),
+        numbers in prop::collection::vec(prop_oneof![arb_num(), Just("1".to_string()), Just("0.5".to_string()), Just("nan".to_string())], 8),
+        color in prop::sample::select(vec!["0 1 1 0 1 0 0 Xa", "0 1 1 0 (Ink) 0.5 0 Xx", "", "(Dots) p", "1 g"]),
+        reach in prop::sample::select(vec!["90", "10", "1e308", "nan"]),
+        turn in prop::sample::select(vec!["0.5", "nan", "1e308", "", "left"]),
+        cut in 0usize..3_000,
+        edits in prop::collection::vec((0usize..3_000, prop::sample::select(vec!['0', '9', '-', ' ', '\n', '(', ')', '/', ':', ';', ',', '[', ']', '%', '_', 'X', 'a'])), 0..8),
+    ) {
+        use vectorcraft_testkit::ai;
+        let point = format!("{color}\n1 {} {} {} {}\n/ColorPoint ,\n", numbers[0], numbers[1], numbers[2], numbers[3]);
+        let segment = format!("{color}\n{} 0 {} {} 0 0 {} {}\n/ColorSegment ,\n", numbers[0], numbers[4], numbers[5], numbers[6], numbers[7]);
+        let curve = format!("1 {} /ColorSegments ,\n{}/ColorCurve ,\n", said.2, segment.repeat(counts.2));
+        // One time in five the counts are the true ones.
+        let (points, curves) = if said.0 == 4 { (counts.0 as i64, counts.1 as i64) } else { (said.0, said.1) };
+        let header = format!(
+            "%AI9_BeginArtStyles\n/KnownStyle :\n(Fade) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+             /BasicFilter :\n(Smooth Shading Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/SmoothShadingStyle : (S) {points} /ColorPoints ,\n{}\
+             {curves} /ColorCurves ,\n{}0 /InterpolationType ,\n;\n (SmoothShadingStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n%AI9_EndArtStyles\n",
+            point.repeat(counts.0),
+            curve.repeat(counts.1),
+        );
+        let object = format!(
+            "u\n10 10 m\n{reach} 10 L\n{reach} {reach} L\nf\nU\n6 () XW\n%_10 10 m\n%_{reach} 10 L\n%_{reach} {reach} L\n%_n\n\
+             %_/ArtDictionary :\n%_({turn}) /String (BBAccumRotation) ,\n%_;\n%_\n1 (Fade) XW\n"
+        );
+        let text = ai::editing_data(200.0, 100.0, &format!("{header}%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{object}LB\n%AI5_EndLayer--\n"));
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&mutate_text(&text, cut, &edits))].concat();
+        let mut broken = vec![];
+        survive("hostile .ai freeform gradient", || {
+            let d = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0;
+            d.walk(|n| {
+                if let Some(vectorcraft_color::Paint::Gradient(g)) = n.appearance.fill().map(|f| &f.paint)
+                    && let Some(f) = &g.freeform
+                    && (f.points.is_empty() || f.points.iter().any(|p| !p.at.is_finite() || !(0.0..=1.0).contains(&p.spread)))
+                {
+                    broken.push(f.clone());
+                }
+            });
+            Some(d)
+        })?;
+        prop_assert_eq!(broken, vec![], "a gradient that was read has points, at finite places, with spreads that are fractions");
+    }
+
     /// A `.ai` whose editing data is damaged or hostile.
     #[test]
     fn ai_editing_data_never_panics(cut in 0usize..3_000, edits in prop::collection::vec((0usize..3_000, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '/', ':', ';', '[', ']', '%', 'q', 'Q', 'W', 'u', 'U', 'L', 'l', 'c', 'C', 'v', 'V', 'y', 'Y', 'k', 'x'])), 0..12), damage in prop::collection::vec((0usize..4_000, any::<u8>()), 0..4)) {
@@ -5771,6 +6098,36 @@ proptest! {
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
         survive("hostile .ai type", || vectorcraft_eps::ai_alone(&private).ok().map(|r| r.0))?;
         survive("hostile .ai type beside a page", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+    }
+
+    /// A `.ai` whose perspective grid, or the plane its art is on, is damaged or hostile. A grid that
+    /// opens is one the app can draw.
+    #[test]
+    fn ai_perspective_grid_never_panics(
+        kind in prop::sample::select(vec!["1", "2", "3", "0", "1e308", "nan"]),
+        key in prop::sample::select(vec!["StationPoint", "LeftVanishingPoint", "RightVanishingPoint", "LeftPlaneBottomPoint", "LeftPlaneTopPoint", "LeftPlaneCellExtent", "FloorVanishingPoint"]),
+        (x, y) in (prop::sample::select(vec![-1e308, -1e6, 0.0, 30.0, 80.0, 100.0, 1e6, 1e308]), prop::sample::select(vec![-1e308, -1e6, 0.0, 30.0, 80.0, 180.0, 1e6, 1e308])),
+        (length, value) in (prop::sample::select(vec!["LeftFaceAngle", "HorizonHeight", "CellSize", "CellCount", "FloorOffset", "LeftOpacity"]), prop::sample::select(vec!["0", "-1", "1e-300", "45", "1e6", "1e308", "-1e308", "nan"])),
+        moved in prop::sample::select(vec![0.0, 50.0, -50.0, 1e7, 1e308, -1e308]),
+        cut in 0usize..4_000,
+        edits in prop::collection::vec((0usize..4_000, prop::sample::select(vec!['0', '9', '-', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', '_', 'u', 'U'])), 0..8),
+    ) {
+        use vectorcraft_testkit::ai;
+        use vectorcraft_tools::distort::perspective::PerspectiveGrid;
+        let mut grid = ai::two_point_grid();
+        grid.retain(|(k, _)| *k != "Type" && *k != key && *k != length);
+        grid.extend([("Type", format!("{kind} /Int")), (key, ai::grid_point(x, y)), (length, format!("{value} /Real"))]);
+        let square = format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 40.0, 40.0));
+        let art: String = (0..3).map(|plane| format!("u\n{square}{}U\n", ai::on_plane(plane, moved))).collect();
+        let text = mutate_text(&ai::perspective_file(&grid, &art), cut, &edits);
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
+        let mut invalid = None;
+        survive("hostile .ai perspective grid", || {
+            let doc = vectorcraft_eps::ai_alone(&private).ok().map(|r| r.0);
+            invalid = doc.as_ref().and_then(PerspectiveGrid::from_doc).and_then(|g| g.validate().err());
+            doc
+        })?;
+        prop_assert!(invalid.is_none(), "{invalid:?}");
     }
 
     /// A `.ai` whose variable library is damaged or hostile: the library is counted for the warning
@@ -6612,7 +6969,12 @@ fn the_styled_definitions_fuzz_data_opens_live() {
     let live = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && n.appearance.effects.len() == 1;
     for name in ["P", "Q"] {
         let tile = doc.pattern(name).map(|p| p.art.clone()).unwrap_or_else(|| panic!("{name}: {warnings:?}"));
-        assert!(tile.len() == 1 && live(&tile[0]), "{name}: {warnings:?} {tile:?}");
+        assert_eq!(tile.len(), 1, "{name}: {warnings:?} {tile:?}");
+        let vectorcraft_doc::NodeKind::Group { clip: true, children } = &tile[0].kind else { panic!("{name}: {warnings:?} {tile:?}") };
+        assert!(
+            matches!(children.as_slice(), [clip, n] if matches!(clip.kind, vectorcraft_doc::NodeKind::Path { clipping: true, .. }) && live(n)),
+            "{name}: {warnings:?} {tile:?}"
+        );
     }
     let lib = vectorcraft_brush::library(&doc);
     let brush = lib.iter().find(|b| b.name == "B").unwrap_or_else(|| panic!("{warnings:?}"));
@@ -6858,8 +7220,51 @@ fn the_linked_areas_fixture_opens_as_threaded_frames() {
     assert_eq!(format!("{first}{second}"), "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen");
 }
 
+/// The linked areas as a mask (rendering mode 7, §5.7) of a square in a clipping group.
+fn linked_mask() -> String {
+    format!("q\n{}0.5 g\n100 0 m\n100 100 L\n200 100 L\n200 0 L\nf\nQ\n", LINKED_AREAS.replace("0 Tr\n", "7 Tr\n"))
+}
+
+/// The linked areas used as a mask open as the clipping path of the square: a group of both frames, with the story flowing
+/// from the first into the second, so the letters in both clip.
+#[test]
+fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
+    use vectorcraft_doc::NodeKind;
+    let l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&linked_mask()).as_bytes()).unwrap();
+    let [thread] = &l.doc.text_threads[..] else { panic!("one thread: {:?} {:?}", l.doc.text_threads, l.warnings) };
+    let kids = l.doc.layers[0].children().unwrap();
+    let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("a clipping group: {kids:?}") };
+    let [clip, _square] = group.children().unwrap().as_slice() else { panic!("the type and the square: {group:?}") };
+    let texts: Vec<_> = clip
+        .clip_objects()
+        .into_iter()
+        .rev()
+        .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some((n.id, t.plain_text())) } else { None })
+        .collect();
+    assert_eq!(texts.iter().map(|(id, _)| *id).collect::<Vec<_>>(), *thread);
+    let [(_, first), (_, second)] = texts.as_slice() else { panic!("two frames: {texts:?}") };
+    assert!(!first.is_empty() && !second.is_empty(), "the story flows on into the second frame: {texts:?}");
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, with
+    /// the frames of every thread in the document, or refused.
+    #[test]
+    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
+        let text = linked_areas_ai(&mutate_text(&linked_mask(), cut, &edits));
+        let mut threads = vec![];
+        survive("PostScript-form .ai with a damaged mask of linked areas", || {
+            let doc = vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok()?.doc;
+            let is_type = |id| matches!(doc.node(id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Text(_)));
+            threads = doc.text_threads.iter().map(|t| (t.len(), t.iter().filter(|id| is_type(**id)).count())).collect();
+            Some(doc)
+        })?;
+        for (listed, found) in threads {
+            prop_assert!(listed >= 2 && found == listed, "a thread of {listed} frames with {found} in the document");
+        }
+    }
 
     /// That `.ai` with its linked areas damaged (their text paths, frames and characters): read, or
     /// refused.
@@ -7133,6 +7538,8 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_",
             "\n%AI5_BeginRaster\n",
             "\n%AI5_EndRaster\n",
+            "\n%_%AI5_BeginRaster\n",
+            "\n%_%AI5_EndRaster\n",
             "\n%%BeginData: 12\rXI\n",
             // Image operands past 2^25 pixels, of odd 1-bit rows, and past the hard limits: as
             // many pixels as a u32 side allows, more samples than the bytes allowed, sizes that
@@ -7164,6 +7571,15 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_/ArtDictionary :\n%_2 /Int (AI11 PlacedPDFPageIndex) ,\n%_4 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
             "\n%_/ArtDictionary :\n%_-1e308 /Real (AI11 PlacedPDFPageIndex) ,\n%_99 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
             "\n%_/ArtDictionary :\n%_(2) /String (AI11 PlacedPDFPageIndex) ,\n%_5 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
+            // Image Trace objects: a source image on `%_` lines with its options, one with hostile
+            // options, the drawn art's counts, and the plug-in's `XP`.
+            "\n%_u\n%_[1 0 0 1 0 0] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000\n%_U\n%_/ArtDictionary :\n%_/Dictionary :\n\
+             %_0 /Int (adobe/vectorize/mode) ,\n%_; (adobe/vectorize/options) ,\n%_;\nu 0 0 m 5 5 L f U\n(Adobe Vectorized Object) 1 0 0 XP\n",
+            "\n%_u\n%_U\n%_/ArtDictionary :\n%_/Dictionary :\n%_1e308 /Int (adobe/vectorize/mode) ,\n%_-1 /Real (adobe/vectorize/ip/PathFidelity) ,\n\
+             %_1 /Bool (adobe/vectorize/output/shouldIgnoreColors) ,\n%_/Array :\n%_/Array :\n%_-1e308 /Int ,\n%_; ,\n%_; (adobe/vectorize/output/ignoreColors) ,\n\
+             %_; (adobe/vectorize/options) ,\n%_;\n",
+            "\n%_/ArtDictionary :\n%_/Dictionary : /NotRecorded ,\n%_1e308 /Int (adobe/vectorize/statistics/pathcount) ,\n%_; (adobe/vectorize/statistics) ,\n%_;\n",
+            "\n(Adobe Vectorized Object) 1 0 0 XP\n",
             "\n%AI28_BeginPlacedRelativePath\n",
             "\n%AI28_BeginPlacedRelativePath\n(src/)\n%AI28_EndPlacedRelativePath\n",
             "\n%AI28_BeginPlacedRelativePath\n(..\\\\..\\\\art\\\\)\n%AI28_EndPlacedRelativePath\n",
@@ -7282,6 +7698,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "0 /Bool (anch) ,",
             "(Adobe Inner Glow) 1 0 /Filter ,",
             "(Adobe Fuzzy Mask) 1 0 /Filter ,",
+            "(Adobe PSL Gaussian Blur) 1 0 /Filter ,",
             "(Adobe Round Corners) 1 0 /Filter ,",
             "(Adobe Scribble Fill) 1 0 /Filter ,",
             "(Chain Style Filter) 0 0 /Filter ,",
@@ -7363,6 +7780,12 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "/RTransformMatrix",
             "5 /Int (AI13PatternRegistrationType) ,",
             "; (AI19SymbolAppearanceMap) ,",
+            "; (AI19SymbolOverriddenSymbolMap) ,",
+            "1 /Bool (AI19SymbolAppearanceOverride) ,",
+            "%_/ArtDictionary :",
+            "/Dictionary :",
+            "(P1) /String (AI19SymbolIDKey) ,",
+            "/GObjRef : (Look) /ArtStyle ; (P1) ,",
         ])
         .prop_map(str::to_string),
     ]
@@ -7964,6 +8387,7 @@ const SCRIPT_PIECES: &[&str] = &[
     "#target acme",
     "//@include 'a.jsxinc'",
     "#includepath 'x;..'",
+    "#engine '$lib'",
     "#pragma",
     "app",
     "activeDocument",
@@ -8677,6 +9101,11 @@ deep_files! {
     // PDF: clips inside clips (saved states never restored); arrays in arrays as an operand and as
     // an object; dictionaries in dictionaries as a resource and inline; marked content never ended.
     pdf_clips_in_clips: "clips.pdf", deep_pdf(&format!("{} 0 0 5 5 re f", "q 0 0 50 50 re W n ".repeat(20_000)), "<< >>");
+    pdf_clips_in_clips_of_a_knockout_group: "knockout.pdf", {
+        let clips = "-20 0 m 120 0 l 50 140 l h W n ".repeat(20_000);
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >>";
+        handmade_pdf_with("/X0 Do", "<< /XObject << /X0 5 0 R >> >>", "[0 0 100 100]", &[packed(form, &format!("0 0 100 100 re f {clips} 40 40 5 5 re f"))])
+    };
     pdf_arrays_in_an_operand: "arrays.pdf", deep_pdf(&format!("BT {}{} TJ ET 0 0 5 5 re f", "[".repeat(100_000), "]".repeat(100_000)), "<< >>");
     pdf_arrays_in_an_object: "boxes.pdf", handmade_pdf("0 0 5 5 re f", "<< >>", &format!("{}0 0 100 100{}", "[".repeat(100_000), "]".repeat(100_000)));
     pdf_dictionaries_in_resources: "dicts.pdf", deep_pdf("0 0 5 5 re f", &format!("{}{}", "<< /A ".repeat(50_000), ">> ".repeat(50_000)));
@@ -8709,6 +9138,18 @@ fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
         pairs.extend([pair(0, "ENDSEC"), pair(0, "SECTION"), pair(2, "ENTITIES"), pair(0, "INSERT"), pair(2, "B0"), pair(10, "0"), pair(20, "0")]);
         pairs.extend([pair(0, "LINE"), pair(10, "0"), pair(20, "0"), pair(11, "9"), pair(21, "9"), pair(0, "ENDSEC"), pair(0, "EOF")]);
         open_deep("blocks.dxf", dxf_text(&pairs).as_bytes()).expect("opens");
+    });
+}
+
+#[test]
+fn placed_eps_files_included_in_each_other_open_on_a_small_stack() {
+    on_a_small_stack(|| {
+        // A session reads placed documents' files when they are drawn.
+        let _ = vectorcraft_engine::Session::new();
+        let (doc, _) = open_deep("deep.eps", vectorcraft_testkit::ai::nested_included_eps(300).as_bytes()).expect("opens");
+        let mut placed = 0;
+        doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1);
     });
 }
 
@@ -8891,6 +9332,9 @@ fn a_graph_design_of_deep_art_and_of_a_symbol_holding_itself_is_drawn() {
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: craft_geom::Affine::IDENTITY });
         let art = (0..MAX_DEPTH + 4).fold(instance, |inner, _| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]));
         doc.graph_designs.push(GraphDesign { name: "deep".into(), art: std::sync::Arc::new(art) });
+        // Nothing else in the file is nested past the cap, so the note is for the design.
+        let (_, warnings) = open_deep("design.vectorcraft", &vectorcraft_format::save_file(&doc)).expect("opens");
+        assert!(merged(&warnings), "{warnings:?}");
         art_by_name_survives("a graph design of deep art", doc);
     });
 }
@@ -9060,6 +9504,79 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
             assert!(!s.doc().unwrap().doc.too_deep(None), "{cmd} {p}");
         }
     });
+}
+
+/// The PDF writer draws art as deep as it may be on a 640 KB stack. The 1 MB of a Windows main
+/// thread then has room for larger frames there and for what called the writer.
+#[test]
+fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+    use vectorcraft_doc::{Appearance, Knockout, Node, NodeKind, PatternDef, Symbol};
+    fn square(doc: &mut Document, fill: Paint) -> Node {
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        Node::path(doc.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0))
+    }
+    fn red() -> Paint {
+        Paint::solid(Color::rgb8(200, 0, 0))
+    }
+    // Only the deepest object is green.
+    fn green() -> Paint {
+        Paint::solid(Color::rgb8(0, 255, 0))
+    }
+    let instance =
+        |doc: &mut Document, of: String| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: of, xf: craft_geom::Affine::IDENTITY });
+    let pattern = |of: String| Paint::Pattern { pattern: of, xf: craft_geom::Affine::IDENTITY };
+    // Symbols in one another, each one's art `levels` groups of a kind around the next instance.
+    let nested = |levels: usize, group: &dyn Fn(&mut Document, Node) -> Node| {
+        let mut doc = nested_document(1);
+        // Under the layer and the first instance.
+        let symbols = (MAX_DRAWN_DEPTH - 2) / (levels + 1);
+        for i in 0..symbols {
+            let inner = if i + 1 < symbols { instance(&mut doc, format!("s{}", i + 1)) } else { square(&mut doc, green()) };
+            let art = (0..levels).fold(inner, |inner, _| group(&mut doc, inner));
+            doc.symbols.push(Symbol { dynamic: false, name: format!("s{i}"), art: std::sync::Arc::new(art) });
+        }
+        let first = instance(&mut doc, "s0".into());
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, first).unwrap();
+        doc
+    };
+    let plain = |doc: &mut Document, inner: Node| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]);
+    let clipped = |doc: &mut Document, inner: Node| {
+        let children = vec![std::sync::Arc::new(square(doc, red())), std::sync::Arc::new(inner)];
+        Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true })
+    };
+    let knockout = |doc: &mut Document, inner: Node| {
+        let children = vec![std::sync::Arc::new(inner), std::sync::Arc::new(square(doc, red()))];
+        let mut group = Node::group(doc.alloc_id(), children);
+        group.knockout = Knockout::On;
+        group
+    };
+    // Patterns painted with one another.
+    let mut patterns = nested_document(1);
+    for i in 0..MAX_DRAWN_DEPTH - 2 {
+        let fill = if i + 3 < MAX_DRAWN_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
+        let tile = square(&mut patterns, fill);
+        patterns.patterns.push(PatternDef::new(&format!("p{i}"), vec![std::sync::Arc::new(tile)]));
+    }
+    let painted = square(&mut patterns, pattern("p0".into()));
+    let layer = patterns.layers[0].id;
+    patterns.insert(Some(layer), usize::MAX, painted).unwrap();
+    for (what, doc) in [
+        ("instances", nested(0, &plain)),
+        // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
+        ("groups", nested(20, &plain)),
+        ("clipping groups", nested(20, &clipped)),
+        ("knockout groups", nested(20, &knockout)),
+        ("patterns", patterns),
+    ] {
+        assert!(!doc.clone().limit_depth(), "{what}: within the caps");
+        let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+        let pdf = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert!(pdf.contains(" 0 1 0 rg "), "{what}: the deepest object is written");
+    }
 }
 
 #[test]

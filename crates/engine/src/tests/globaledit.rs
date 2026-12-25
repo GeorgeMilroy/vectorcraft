@@ -668,13 +668,20 @@ fn any_selected_member_leads_and_fills_reach_the_others_only_when_they_change() 
     assert!(close(bounds(&s, a), Rect::new(50.0, 0.0, 150.0, 100.0)), "{:?}", bounds(&s, a));
     assert!(close(bounds(&s, c), Rect::new(510.0, 0.0, 530.0, 20.0)), "{:?}", bounds(&s, c));
     assert_eq!(fill(&s, c), c_fill);
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Move");
     // A new fill reaches all of them, and the stroke weight stays the model's, not scaled.
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Fill Color");
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     for id in [a, b, c] {
         assert_eq!(fill(&s, id), "#ff0000");
         assert_eq!(node(&s, id).appearance.stroke_width(), 4.0);
     }
+    s.begin_interaction("Fill Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(fill(&s, a), "#00ff00");
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Fill Color");
     // Selection changes alone edit nothing; after Stop Global Edit an edit stays on its object.
     s.execute("select.globalEdit", &json!({})).unwrap();
     s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
@@ -757,6 +764,7 @@ fn symbol_instances_of_one_symbol_match() {
     let was = xf(&s, second);
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
     let (now, want) = (xf(&s, second).as_coeffs(), (Affine::translate((10.0, 0.0)) * was).as_coeffs());
+    // test-lint: allow all-unguarded `as_coeffs` gives an array of six numbers
     assert!(now.iter().zip(want).all(|(p, q)| (p - q).abs() < 1e-6), "{now:?} vs {want:?}");
 }
 
@@ -1472,5 +1480,6 @@ fn a_rotated_symbol_instance_is_taken_and_a_reflected_one_is_not() {
     // The instance turned by 30° counter-clockwise moves along its own direction.
     let moved = Affine::rotate((-30f64).to_radians()) * Point::new(10.0, 0.0);
     let (now, want) = (xf(&s, turned).as_coeffs(), (Affine::translate(moved.to_vec2()) * was).as_coeffs());
+    // test-lint: allow all-unguarded `as_coeffs` gives an array of six numbers
     assert!(now.iter().zip(want).all(|(p, q)| (p - q).abs() < 1e-6), "{now:?} vs {want:?}");
 }
